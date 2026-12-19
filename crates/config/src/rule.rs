@@ -553,6 +553,7 @@ const IN_TYPES: &[&str] = &[
     "SUDOKU",
     "TRUSTTUNNEL",
     "SHADOWQUIC",
+    "NOWHERE",
     "INNER",
     "SOCKS",
 ];
