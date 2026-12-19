@@ -398,6 +398,11 @@ async fn now_is_the_member_a_new_site_dials_first_while_a_redial_takes_another()
         exit_and_now(&rig, "warm.com").await,
         ("c1".into(), "c1".into())
     );
+    // Wait for warm.com's relay to finish so a late on_download cannot reset c1's refusal count.
+    assert!(
+        eventually(|| rig.engine.connection_count() == 0).await,
+        "warm.com relay must finish before closing c1"
+    );
     first.close().await;
     for site in ["s0.com", "s1.com", "s2.com", "s3.com"] {
         assert_eq!(
