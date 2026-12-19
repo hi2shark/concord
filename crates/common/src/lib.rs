@@ -117,6 +117,11 @@ pub use packet::{
     recv_packet, send_packet,
 };
 #[cfg(feature = "io")]
+pub use serve::{
+    BackgroundReload, BackgroundService, BackgroundServiceHandle, RunningBackgroundService,
+    StartedBackgroundService,
+};
+#[cfg(feature = "io")]
 pub use stream::{
     Attached, BoxRead, BoxStream, BoxWrite, DirectIo, PeekedStream, RawSocket, Stream,
     split_with_lock,

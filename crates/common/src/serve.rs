@@ -12,10 +12,14 @@ use std::time::Duration;
 
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+use tokio_util::sync::{CancellationToken, DropGuard};
+use tokio_util::task::TaskTracker;
 
 use crate::addr::Address;
 use crate::flow::FlowHandler;
 use crate::meta::{InboundInfo, InboundKind, Special};
+use crate::outbound::SocketFactory;
 use crate::packet::PacketBuf;
 use crate::task::Tasks;
 
@@ -147,6 +151,175 @@ impl UdpServe {
     }
 }
 
+/// A service whose lifetime is a listener's, but which opens and owns its sockets. Egress
+/// listeners have no bind address for the listener layer to reconcile.
+pub trait BackgroundService: Send + Sync + 'static {
+    fn start(
+        self: Arc<Self>,
+        cx: Arc<InboundCx>,
+        sockets: Option<&Arc<dyn SocketFactory>>,
+    ) -> io::Result<StartedBackgroundService<Self>>;
+
+    fn local_addrs(&self) -> Vec<SocketAddr> {
+        Vec::new()
+    }
+}
+
+pub struct StartedBackgroundService<S: BackgroundService + ?Sized> {
+    pub reload: BackgroundReload<S>,
+    pub serve: UdpServe,
+}
+
+/// `Applied` keeps the running service and updates its flow context; `Rebind` stops it before
+/// the replacement starts. The next service is the same concrete type as `Self`.
+pub type BackgroundReload<S> = Box<dyn Fn(&Arc<S>, Arc<InboundCx>) -> ReloadOutcome + Send + Sync>;
+
+type BackgroundErasedReload = Box<dyn Fn(&dyn Any, Arc<InboundCx>) -> ReloadOutcome + Send + Sync>;
+
+struct ErasedStartedBackground {
+    reload: BackgroundErasedReload,
+    serve: UdpServe,
+}
+
+trait ErasedBackground: Send + Sync {
+    fn as_any(&self) -> &dyn Any;
+
+    fn start(
+        &self,
+        cx: Arc<InboundCx>,
+        sockets: Option<&Arc<dyn SocketFactory>>,
+    ) -> io::Result<ErasedStartedBackground>;
+
+    fn local_addrs(&self) -> Vec<SocketAddr>;
+}
+
+impl<S: BackgroundService> ErasedBackground for Arc<S> {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn start(
+        &self,
+        cx: Arc<InboundCx>,
+        sockets: Option<&Arc<dyn SocketFactory>>,
+    ) -> io::Result<ErasedStartedBackground> {
+        let StartedBackgroundService { reload, serve } = self.clone().start(cx, sockets)?;
+        let reload = Box::new(
+            move |next: &dyn Any, cx| match next.downcast_ref::<Arc<S>>() {
+                Some(next) => reload(next, cx),
+                None => ReloadOutcome::Rebind,
+            },
+        );
+        Ok(ErasedStartedBackground { reload, serve })
+    }
+
+    fn local_addrs(&self) -> Vec<SocketAddr> {
+        (**self).local_addrs()
+    }
+}
+
+/// A configured background service, kept in a listener definition until its run starts.
+#[derive(Clone)]
+pub struct BackgroundServiceHandle {
+    service: Arc<dyn ErasedBackground>,
+    sockets: Option<Arc<dyn SocketFactory>>,
+}
+
+impl BackgroundServiceHandle {
+    pub fn new<S: BackgroundService>(service: S, sockets: Option<Arc<dyn SocketFactory>>) -> Self {
+        Self::from_arc(Arc::new(service), sockets)
+    }
+
+    pub fn from_arc<S: BackgroundService>(
+        service: Arc<S>,
+        sockets: Option<Arc<dyn SocketFactory>>,
+    ) -> Self {
+        Self {
+            service: Arc::new(service),
+            sockets,
+        }
+    }
+
+    pub fn start(&self, cx: Arc<InboundCx>) -> io::Result<RunningBackgroundService> {
+        let cancel = cx.tasks.child_token();
+        let _cancel = cancel.clone().drop_guard();
+        let (service_tasks, scope) = cx.tasks.child_scope(cancel.clone());
+        let service_cx = Arc::new(InboundCx {
+            name: cx.name.clone(),
+            special: cx.special.clone(),
+            handler: cx.handler.clone(),
+            tasks: service_tasks.clone(),
+        });
+        let ErasedStartedBackground { reload, serve } =
+            match self.service.start(service_cx, self.sockets.as_ref()) {
+                Ok(started) => started,
+                Err(err) => {
+                    cancel.cancel();
+                    scope.close();
+                    return Err(err);
+                }
+            };
+        let (serve, released) = serve.into_parts();
+        let serving_cancel = cancel.clone();
+        let guard = cancel.clone();
+        let task = cx.tasks.spawn(async move {
+            let _cancel = guard.drop_guard();
+            crate::task::until_cancelled(&serving_cancel, serve).await;
+        });
+        Ok(RunningBackgroundService {
+            reload,
+            cancel,
+            _cancel,
+            tasks: service_tasks,
+            scope,
+            task,
+            local_addrs: self.service.local_addrs(),
+            released,
+        })
+    }
+}
+
+pub struct RunningBackgroundService {
+    reload: BackgroundErasedReload,
+    cancel: CancellationToken,
+    _cancel: DropGuard,
+    tasks: Tasks,
+    scope: TaskTracker,
+    task: JoinHandle<()>,
+    local_addrs: Vec<SocketAddr>,
+    released: Option<oneshot::Receiver<()>>,
+}
+
+impl RunningBackgroundService {
+    pub fn reload(&self, next: &BackgroundServiceHandle, cx: Arc<InboundCx>) -> ReloadOutcome {
+        let cx = Arc::new(InboundCx {
+            name: cx.name.clone(),
+            special: cx.special.clone(),
+            handler: cx.handler.clone(),
+            tasks: self.tasks.clone(),
+        });
+        (self.reload)(next.service.as_any(), cx)
+    }
+
+    pub fn local_addrs(&self) -> &[SocketAddr] {
+        &self.local_addrs
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.task.is_finished()
+    }
+
+    pub async fn stop(self) {
+        self.cancel.cancel();
+        let _ = self.task.await;
+        self.scope.close();
+        self.scope.wait().await;
+        if let Some(released) = self.released {
+            let _ = released.await;
+        }
+    }
+}
+
 /// A protocol that takes the listener's UDP socket whole (QUIC servers, Mieru UDP): it reads
 /// and writes the socket itself and owns in-place reloads through the [`UdpReload`] handle.
 pub trait UdpEndpoint: Send + Sync + Sized + 'static {
@@ -240,6 +413,7 @@ mod tests {
     use crate::meta::{FlowMeta, UdpFlow};
     use crate::packet::UdpPayload;
     use crate::stream::BoxStream;
+    use tokio::sync::watch;
 
     struct NullHandler;
 
@@ -338,5 +512,85 @@ mod tests {
 
         assert_eq!(running.reload(&other, test_cx("b")), ReloadOutcome::Rebind);
         assert_eq!(reloads.load(Ordering::Relaxed), 2);
+    }
+
+    struct TestBackground {
+        key: u64,
+        starts: Arc<AtomicUsize>,
+        stops: Arc<AtomicUsize>,
+    }
+
+    impl BackgroundService for TestBackground {
+        fn start(
+            self: Arc<Self>,
+            cx: Arc<InboundCx>,
+            _sockets: Option<&Arc<dyn SocketFactory>>,
+        ) -> io::Result<StartedBackgroundService<Self>> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            let child_stops = self.stops.clone();
+            cx.tasks.spawn(async move {
+                let _stopped = StopOnDrop(child_stops);
+                std::future::pending::<()>().await;
+            });
+            let key = self.key;
+            let (tx, mut rx) = watch::channel((self.clone(), cx));
+            let reload = Box::new(move |next: &Arc<Self>, cx| {
+                if next.key != key || tx.send((next.clone(), cx)).is_err() {
+                    return ReloadOutcome::Rebind;
+                }
+                ReloadOutcome::Applied
+            });
+            let stops = self.stops.clone();
+            let serve = UdpServe::in_task(Box::pin(async move {
+                let _stopped = StopOnDrop(stops);
+                while rx.changed().await.is_ok() {}
+            }));
+            Ok(StartedBackgroundService { reload, serve })
+        }
+    }
+
+    struct StopOnDrop(Arc<AtomicUsize>);
+
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn background_service_preserves_same_config_replaces_changes_and_drains_on_stop() {
+        let starts = Arc::new(AtomicUsize::new(0));
+        let stops = Arc::new(AtomicUsize::new(0));
+        let definition = |key| {
+            BackgroundServiceHandle::new(
+                TestBackground {
+                    key,
+                    starts: starts.clone(),
+                    stops: stops.clone(),
+                },
+                None,
+            )
+        };
+        let first = definition(1);
+        let running = first.start(test_cx("first")).unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            running.reload(&definition(1), test_cx("second")),
+            ReloadOutcome::Applied
+        );
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert_eq!(stops.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            running.reload(&definition(2), test_cx("third")),
+            ReloadOutcome::Rebind
+        );
+        running.stop().await;
+        assert_eq!(stops.load(Ordering::SeqCst), 2);
+        let replacement = definition(2).start(test_cx("replacement")).unwrap();
+        tokio::task::yield_now().await;
+        replacement.stop().await;
+        assert_eq!(starts.load(Ordering::SeqCst), 2);
+        assert_eq!(stops.load(Ordering::SeqCst), 4);
     }
 }
