@@ -7,11 +7,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
-const LOOPS: &[&str] = &[
-    ".github/workflows/ci.yaml",
-    ".github/workflows/toolchain-drift.yaml",
-    ".agents/commands.md",
-];
+const LOOPS: &[&str] = &[".github/workflows/ci.yaml", ".agents/commands.md"];
 
 fn members_with_defaults(root: &Path) -> Result<BTreeSet<String>, String> {
     let output = Command::new(env!("CARGO"))

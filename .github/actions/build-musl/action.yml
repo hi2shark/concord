@@ -1,0 +1,136 @@
+name: build-musl
+description: >-
+  Builds a static Concord desktop binary for a Linux musl target in an Alpine container, using the
+  repository's pinned Rust toolchain and jemalloc.
+
+inputs:
+  target:
+    description: Linux musl target matching the runner architecture
+    required: true
+  out-dir:
+    description: Directory in the workspace that receives the concord binary
+    required: false
+    default: dist
+
+runs:
+  using: composite
+  steps:
+    - name: Prepare build and output directories
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+        OUT_DIR: ${{ inputs.out-dir }}
+      run: |
+        case "$TARGET" in
+          x86_64-unknown-linux-musl|aarch64-unknown-linux-musl) ;;
+          *) echo "Unsupported musl target: $TARGET" >&2; exit 1 ;;
+        esac
+        channel=$(awk -F '"' '/^channel = / { print $2; exit }' rust-toolchain.toml)
+        test -n "$channel"
+        echo "RUST_CHANNEL=$channel" >> "$GITHUB_ENV"
+        cache="$RUNNER_TEMP/concord-musl/$TARGET"
+        action_hash=$(sha256sum .github/actions/build-musl/action.yml | cut -d ' ' -f 1)
+        mkdir -p "$cache/cargo" "$cache/rustup" "$cache/target/$action_hash" "$GITHUB_WORKSPACE/$OUT_DIR"
+        echo "MUSL_CACHE=$cache" >> "$GITHUB_ENV"
+        echo "MUSL_TARGET=$cache/target/$action_hash" >> "$GITHUB_ENV"
+        # A static musl build script cannot dlopen libclang, which bindgen needs on the host.
+        wrapper="$RUNNER_TEMP/concord-musl/rustc-wrapper.sh"
+        cat > "$wrapper" <<'EOF'
+        #!/bin/sh
+        for arg in "$@"; do
+          case "$arg" in
+            --target|--target=*|-vV|--version)
+              exec "$@"
+              ;;
+          esac
+        done
+        exec "$@" -C target-feature=-crt-static
+        EOF
+        chmod +x "$wrapper"
+        echo "MUSL_RUSTC_WRAPPER=$wrapper" >> "$GITHUB_ENV"
+
+    - name: Cache Cargo, Rustup, and build output
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ env.MUSL_CACHE }}
+        key: musl-${{ runner.os }}-${{ runner.arch }}-${{ inputs.target }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', '.github/actions/build-musl/action.yml') }}
+        restore-keys: |
+          musl-${{ runner.os }}-${{ runner.arch }}-${{ inputs.target }}-
+
+    - name: Prune stale build output
+      shell: bash
+      run: |
+        for dir in "$MUSL_CACHE"/target/*; do
+          test -d "$dir" || continue
+          test "${dir##*/}" = "${MUSL_TARGET##*/}" || rm -rf -- "$dir"
+        done
+
+    - name: Build and verify the static binary
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+        OUT_DIR: ${{ inputs.out-dir }}
+      run: |
+        docker run --rm \
+          -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+          -e TARGET -e RUST_CHANNEL -e OUT_DIR \
+          -e RUSTC_WRAPPER=/rustc-wrapper.sh \
+          -v "$GITHUB_WORKSPACE:/workspace:ro" \
+          -v "$MUSL_RUSTC_WRAPPER:/rustc-wrapper.sh:ro" \
+          -v "$MUSL_CACHE/cargo:/cargo" \
+          -v "$MUSL_CACHE/rustup:/rustup" \
+          -v "$MUSL_TARGET:/target" \
+          -v "$GITHUB_WORKSPACE/$OUT_DIR:/output" \
+          alpine:3.22 sh -eu -c '
+            apk add --no-cache build-base g++ libstdc++-dev musl-dev linux-headers \
+              clang20 clang20-libclang cmake ninja perl bash curl git ca-certificates file su-exec
+            test -n "$(find /usr/lib -name libstdc++.a -print -quit)"
+            export CARGO_HOME=/cargo RUSTUP_HOME=/rustup HOME=/root
+            export PATH="$CARGO_HOME/bin:$PATH" RUSTUP_INIT_SKIP_PATH_CHECK=yes
+            if [ ! -x /cargo/bin/rustup ]; then
+              curl --proto "=https" --tlsv1.2 -fsSL https://sh.rustup.rs | \
+                sh -s -- -y --no-modify-path --default-toolchain "$RUST_CHANNEL" \
+                  --profile minimal
+            fi
+             if ! /cargo/bin/rustup toolchain list | \
+               awk -v channel="$RUST_CHANNEL" -v target="$TARGET" "\$1 == channel || \$1 == channel \"-\" target { found = 1 } END { exit !found }"; then
+              /cargo/bin/rustup toolchain install "$RUST_CHANNEL" --profile minimal
+            fi
+            if ! /cargo/bin/rustup target list --installed --toolchain "$RUST_CHANNEL" | grep -Fxq "$TARGET"; then
+              /cargo/bin/rustup target add --toolchain "$RUST_CHANNEL" "$TARGET"
+            fi
+            chown -R "$HOST_UID:$HOST_GID" /cargo /rustup /target /output
+            exec su-exec "$HOST_UID:$HOST_GID" bash -eu -c "$(cat <<"MUSL"
+            export CARGO_HOME=/cargo RUSTUP_HOME=/rustup CARGO_TARGET_DIR=/target
+            export PATH="$CARGO_HOME/bin:$PATH" HOME=/tmp
+            export RUSTUP_TOOLCHAIN="$RUST_CHANNEL"
+            export RUSTC_WRAPPER=/rustc-wrapper.sh
+            export BORING_BSSL_RUST_CPPLIB=static=stdc++
+            export CFLAGS=-DNDEBUG CXXFLAGS=-DNDEBUG CARGO_TERM_COLOR=always
+            export RUSTFLAGS="-C target-feature=+crt-static -L native=/usr/lib"
+            libclang=$(find /usr/lib -name "libclang.so*" -print -quit)
+            test -n "$libclang"
+            export LIBCLANG_PATH="$(dirname "$libclang")"
+            cd /workspace
+            cargo build --release --locked --target "$TARGET" -p concord-desktop --features jemalloc
+            bin="/target/$TARGET/release/concord"
+            test -x "$bin"
+            readelf -h "$bin"
+            dynamic=$(readelf -d "$bin")
+            printf "%s\n" "$dynamic"
+            if grep -q "(NEEDED)" <<<"$dynamic"; then
+              echo "The musl binary has dynamic dependencies" >&2
+              exit 1
+            fi
+            file "$bin"
+            output=$("$bin" -t /dev/null 2>&1) || true
+            printf "%s\n" "$output"
+            if ! grep -Fq "Usage: concord -t -c" <<<"$output"; then
+              echo "The musl binary did not report the expected usage" >&2
+              exit 1
+            fi
+            cp "$bin" /output/concord
+            chmod 755 /output/concord
+        MUSL
+        )"
+          '

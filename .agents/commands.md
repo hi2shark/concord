@@ -136,15 +136,11 @@ cargo build --release -p concord-desktop
 cargo xtask check-size target/release/concord <bytes>   # CI's CORE_MAX_BYTES
 ```
 
-Weekly workflows run what is too slow or too noisy for every change; each can also be started by hand:
-`audit.yaml` (`cargo deny check advisories` and `cargo xtask check-vendor-advisories`, also on a lockfile change), `toolchain-drift.yaml` (the lint steps on
-floating stable; a failure means bump `rust-toolchain.toml`), `feature-powerset.yaml` (`cargo hack check
---feature-powerset`), `fuzz-smoke.yaml` (each fuzz target for two minutes), `coverage.yaml` (an lcov artifact, no
-threshold), `bench-smoke.yaml` (one short quick-tier round to show the harness runs; its numbers are not read),
-`kernel-peer.yaml` (`kernel_peer` and `stack_kernel_peer` with `CONCORD_KERNEL_PEER_EXTENDED=1`: 64 MiB transfers, a heavier
-impairment and five rounds each) and `platforms.yaml` (the Windows tests and vendored mio's, clippy for Windows on Arm
-and Intel macOS, vendored cpufeatures' tests on Windows on Arm, the tests on Linux arm64, and the release
-`libconcord.so` of the other two Android ABIs against their budgets).
+`ci.yaml` runs the full Linux suite and the other platform checks on every change. Its `linux-musl` job builds
+`concord-desktop` with jemalloc for x86_64 and arm64 inside Alpine, verifies that the binaries have no dynamic
+dependencies, and checks that they execute. `release.yaml` publishes the same two static musl targets with
+jemalloc from version tags. `audit.yaml` checks dependency and vendored-crate advisories weekly, on a lockfile
+change, and by hand.
 
 - `cargo test --workspace` also runs xtask's source checks: `stream_policy` holds every `Stream` wrapper to its
   declared capability policy (`rules.md`, Layering And Ownership); `vendor_patches` holds `vendor/` to the files

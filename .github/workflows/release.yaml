@@ -4,11 +4,6 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
-    inputs:
-      easytier:
-        description: Also build the EasyTier library
-        type: boolean
-        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -21,182 +16,139 @@ jobs:
   build:
     if: ${{ !github.event.repository.fork }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
+            target: x86_64-unknown-linux-musl
           - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            host: aarch64-apple-darwin
-          - os: macos-latest
-            target: aarch64-apple-darwin
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-          - os: windows-11-arm
-            target: aarch64-pc-windows-msvc
+            target: aarch64-unknown-linux-musl
     env:
       TARGET: ${{ matrix.target }}
-      EASYTIER: ${{ inputs.easytier && 'true' || 'false' }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: ./.github/actions/go
-      - uses: ./.github/actions/ca-bundle
+      - name: Install CA certificates
+        uses: ./.github/actions/ca-bundle
 
-      - name: Install NASM
-        if: matrix.os == 'windows-latest'
-        shell: pwsh
-        run: choco install nasm --no-progress -y
-
-      - name: Install protoc on Linux
-        if: runner.os == 'Linux' && env.EASYTIER == 'true'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler
-
-      - name: Install protoc on macOS
-        if: runner.os == 'macOS' && env.EASYTIER == 'true'
-        run: command -v protoc || brew install protobuf
-
-      - name: Install protoc on Windows
-        if: runner.os == 'Windows' && env.EASYTIER == 'true'
-        shell: pwsh
-        run: choco install protoc --no-progress -y
-
-      - name: Install LLVM-MinGW for cgo
-        if: matrix.os == 'windows-11-arm'
-        shell: pwsh
-        run: |
-          $name = "llvm-mingw-20261202-ucrt-aarch64"
-          $zip = "$env:RUNNER_TEMP\$name.zip"
-          Invoke-WebRequest "https://github.com/mstorsjo/llvm-mingw/releases/download/20261202/$name.zip" -OutFile $zip
-          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne 'cd0f47fbc4ce22b9b584fc57e0b9a0107fca4230c462c26302415834fa880d0a') {
-            throw "LLVM-MinGW checksum mismatch"
-          }
-          Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP
-          "MINGW_BIN=$env:RUNNER_TEMP\$name\bin" >> $env:GITHUB_ENV
-
-      - name: Build native release on Windows
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          LIBCLANG_PATH: C:\Program Files\LLVM\bin
-        run: |
-          if ((rustc -vV) -cnotcontains "host: $env:TARGET") { throw "Unexpected Rust host" }
-          $arch = if ($env:RUNNER_ARCH -eq 'ARM64') { 'arm64' } else { 'x64' }
-          if ($arch -eq 'arm64') {
-            $env:Path = "$env:LIBCLANG_PATH;$env:MINGW_BIN;$env:Path"
-            $tools = 'aarch64-w64-mingw32-clang', 'clang-cl', 'ninja'
-          } else {
-            $env:Path = "C:\Program Files\NASM;$env:Path"
-            $tools = 'gcc', 'nasm'
-          }
-          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
-          cmd /c "`"$vs\VC\Auxiliary\Build\vcvarsall.bat`" $arch && set" | ForEach-Object {
-            if ($_ -match '^([^=]+)=(.*)$') { Set-Item -LiteralPath "Env:$($Matches[1])" -Value $Matches[2] }
-          }
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $link = (Get-Command link.exe).Source
-          if ((Split-Path $link) -ne (Split-Path (Get-Command cl.exe).Source)) { throw "Unexpected linker: $link" }
-          Get-Command ($tools + 'link.exe' + 'cl.exe' + 'cargo' + 'rustc' + 'go') | Select-Object -ExpandProperty Source
-          $flags = @(if ($env:EASYTIER -eq 'true') { '--easytier' })
-          cargo run --locked -p xtask -- dist --target "$env:TARGET" --out dist @flags
-
-      - name: Build release on Unix
-        if: runner.os != 'Windows'
-        shell: bash
-        env:
-          RUST_HOST: ${{ matrix.host || matrix.target }}
-        run: |
-          rustc -vV | tr -d '\r' | grep -Fx "host: $RUST_HOST"
-          flags=()
-          if [[ "$EASYTIER" == true ]]; then flags+=(--easytier); fi
-          cargo run --locked -p xtask -- dist --target "$TARGET" --out dist "${flags[@]}"
+      - name: Build static musl core
+        uses: ./.github/actions/build-musl
+        with:
+          target: ${{ matrix.target }}
+          out-dir: dist
 
       - name: Package
         shell: bash
         run: |
-          version=$(jq -er '.version' dist/dist.json | tr -d '\r')
-          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
-            rebuild=${GITHUB_REF_NAME#*+}
-            if [[ "$GITHUB_REF_NAME" != "v$version+"* || ! "$rebuild" =~ ^[0-9]+$ ]]; then
-              echo "Expected tag v$version or v$version+N, got $GITHUB_REF_NAME" >&2
-              exit 1
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_TYPE" == tag ]]; then
+            raw=${GITHUB_REF_NAME#v}
+            if [[ "$raw" =~ ^(.+)\+([0-9]+)$ ]]; then
+              version="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+            else
+              version="$raw"
             fi
-            version+=".$rebuild"
+          else
+            version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+            version="$version-${GITHUB_SHA::7}"
           fi
-          core=$(jq -er '.core.file' dist/dist.json | tr -d '\r')
-          tsnet=$(jq -er '.tsnet.file' dist/dist.json | tr -d '\r')
-          members=("$core" "$tsnet" dist.json LICENSE THIRD_PARTY_NOTICES.md)
-          if [[ "$EASYTIER" == true ]]; then
-            easytier=$(jq -er '.easytier.file' dist/dist.json | tr -d '\r')
-            members+=("$easytier")
+          if [[ ! "$version" =~ ^[[:alnum:]][[:alnum:].+_-]*$ ]]; then
+            echo "Unsafe release version: $version" >&2
+            exit 1
           fi
           cp LICENSE THIRD_PARTY_NOTICES.md dist/
-          diff <(printf '%s\n' "${members[@]}" | LC_ALL=C sort) <(find dist -mindepth 1 -maxdepth 1 | sed 's|^dist/||' | LC_ALL=C sort)
           mkdir archives
           cd dist
-          asset="../archives/concord-v$version-$TARGET"
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            python -m zipfile -c "$asset.zip" "${members[@]}"
-            cp "$core" "$asset.exe"
-          else
-            COPYFILE_DISABLE=1 tar -czf "$asset.tar.gz" "${members[@]}"
-            cp "$core" "$asset"
-          fi
+          archive="../archives/concord-v$version-$TARGET"
+          tar -czf "$archive.tar.gz" concord LICENSE THIRD_PARTY_NOTICES.md
+          cp -p concord "$archive"
 
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Upload archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: archive-${{ matrix.target }}
           path: archives/*
           if-no-files-found: error
 
   checksums:
+    if: ${{ !github.event.repository.fork }}
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Download archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: archive-*
           merge-multiple: true
+
       - name: Generate checksums
+        shell: bash
         run: |
-          tars=(concord-*.tar.gz) zips=(concord-*.zip) all=(concord-*)
-          set -- "${tars[@]}" "${tars[@]%.tar.gz}" "${zips[@]}" "${zips[@]/%.zip/.exe}"
-          test "$#" -eq 12
-          test "${#all[@]}" -eq 12
-          sha256sum "$@" > SHA256SUMS
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+          targets=(x86_64-unknown-linux-musl aarch64-unknown-linux-musl)
+          files=()
+          for target in "${targets[@]}"; do
+            bins=(concord-*-"$target")
+            tars=(concord-*-"$target".tar.gz)
+            test "${#bins[@]}" -eq 1
+            test "${#tars[@]}" -eq 1
+            test -f "${bins[0]}"
+            test -f "${tars[0]}"
+            files+=("${bins[0]}" "${tars[0]}")
+          done
+          expected=$((${#targets[@]} * 2))
+          test "${#files[@]}" -eq "$expected"
+          all=(concord-*)
+          test "${#all[@]}" -eq "$expected"
+          sha256sum "${files[@]}" > SHA256SUMS
+
+      - name: Upload checksums
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: checksums
           path: SHA256SUMS
+          if-no-files-found: error
 
-  draft:
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+  release:
+    if: ${{ !github.event.repository.fork && github.event_name == 'push' && github.ref_type == 'tag' }}
     needs: checksums
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Download release files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           merge-multiple: true
-      - name: Create draft release
+
+      - name: Verify checksums and publish release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tars=(concord-*.tar.gz) zips=(concord-*.zip) all=(concord-*)
-          set -- "${tars[@]}" "${tars[@]%.tar.gz}" "${zips[@]}" "${zips[@]/%.zip/.exe}"
-          test "$#" -eq 12
-          test "${#all[@]}" -eq 12
-          sha256sum "$@" | cmp - SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
-            --title "${GITHUB_REF_NAME%%+*}" --notes "Unsigned binaries. macOS builds are not notarized." \
+          targets=(x86_64-unknown-linux-musl aarch64-unknown-linux-musl)
+          files=()
+          for target in "${targets[@]}"; do
+            bins=(concord-*-"$target")
+            tars=(concord-*-"$target".tar.gz)
+            test "${#bins[@]}" -eq 1
+            test "${#tars[@]}" -eq 1
+            test -f "${bins[0]}"
+            test -f "${tars[0]}"
+            files+=("${bins[0]}" "${tars[0]}")
+          done
+          expected=$((${#targets[@]} * 2))
+          test "${#files[@]}" -eq "$expected"
+          all=(concord-*)
+          test "${#all[@]}" -eq "$expected"
+          sha256sum "${files[@]}" | cmp - SHA256SUMS
+          set -- "${files[@]}"
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "${GITHUB_REF_NAME%%+*}" \
+            --notes "Static Linux musl binaries (jemalloc) with Nowhere v3.6.2 (NW3). Built without libconcord_tsnet/easytier dynamic plugins." \
             "$@" SHA256SUMS

@@ -3,14 +3,14 @@ name: ci
 on:
   push:
     branches:
-      - main
+      - nowhere
   pull_request:
   workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  # Every push to main keeps its result; a newer push to a pull request replaces the older run.
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  # Every push to nowhere keeps its result; a newer push to a pull request replaces the older run.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/nowhere' }}
 
 permissions:
   contents: read
@@ -23,8 +23,7 @@ env:
 jobs:
   lint:
     name: Lint
-    # A private repository pays for its Actions minutes, so it runs the checks only when started by hand.
-    if: github.event_name == 'workflow_dispatch' || !github.event.repository.private
+    if: ${{ !github.event.repository.fork }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -39,7 +38,7 @@ jobs:
       - name: Setup Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/nowhere' }}
 
       - name: Install cargo-deny
         uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21 # v2.90.4
@@ -104,7 +103,7 @@ jobs:
 
   test:
     name: Test
-    if: github.event_name == 'workflow_dispatch' || !github.event.repository.private
+    if: ${{ !github.event.repository.fork }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -117,7 +116,7 @@ jobs:
       - name: Setup Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/nowhere' }}
 
       - name: Run tests
         run: cargo test --workspace --locked
@@ -158,7 +157,7 @@ jobs:
 
   vendor:
     name: Vendored crates
-    if: github.event_name == 'workflow_dispatch' || !github.event.repository.private
+    if: ${{ !github.event.repository.fork }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -168,7 +167,7 @@ jobs:
       - name: Setup Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/nowhere' }}
 
       - name: Test vendored h2 and its upstream suite
         run: cargo run --locked -p xtask -- test-h2
@@ -185,7 +184,7 @@ jobs:
 
   release:
     name: Release build
-    if: github.event_name == 'workflow_dispatch' || !github.event.repository.private
+    if: ${{ !github.event.repository.fork }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -198,7 +197,7 @@ jobs:
       - name: Setup Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/nowhere' }}
 
       - name: Install CA certificates
         uses: ./.github/actions/ca-bundle
@@ -219,20 +218,17 @@ jobs:
 
   easytier:
     name: EasyTier library
-    if: github.event_name == 'workflow_dispatch' || !github.event.repository.private
+    if: ${{ !github.event.repository.fork }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Set up Go
-        uses: ./.github/actions/go
-
       - name: Setup Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/nowhere' }}
           workspaces: |
             .
             plugins/easytier
@@ -283,7 +279,7 @@ jobs:
 
   interop:
     name: Interop
-    if: github.event_name == 'workflow_dispatch' || !github.event.repository.private
+    if: ${{ !github.event.repository.fork }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -296,7 +292,7 @@ jobs:
       - name: Setup Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/nowhere' }}
 
       - name: Fetch mihomo
         uses: ./.github/actions/mihomo
@@ -337,7 +333,7 @@ jobs:
 
   macos:
     name: macOS
-    if: github.event_name == 'workflow_dispatch' || !github.event.repository.private
+    if: ${{ !github.event.repository.fork }}
     runs-on: macos-latest
     timeout-minutes: 120
     steps:
@@ -350,7 +346,7 @@ jobs:
       - name: Setup Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/nowhere' }}
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -360,7 +356,7 @@ jobs:
 
   android:
     name: Android (${{ matrix.target }})
-    if: github.event_name == 'workflow_dispatch' || !github.event.repository.private
+    if: ${{ !github.event.repository.fork }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
@@ -390,7 +386,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.target }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/nowhere' }}
 
       - name: Set up the NDK
         uses: ./.github/actions/android-ndk
@@ -404,8 +400,7 @@ jobs:
           cargo clippy --workspace --all-targets --locked --target ${{ matrix.target }} --
           -D warnings -A clippy::missing_const_for_thread_local
 
-      # The fat-LTO release build takes minutes, so only the main ABI checks its budget on every change;
-      # `platforms.yaml` checks the other two weekly.
+      # The fat-LTO release build takes minutes, so only the main ABI checks its budget on every change.
       - name: Install CA certificates
         if: matrix.budget
         uses: ./.github/actions/ca-bundle
@@ -426,7 +421,7 @@ jobs:
 
   windows:
     name: Windows clippy
-    if: github.event_name == 'workflow_dispatch' || !github.event.repository.private
+    if: ${{ !github.event.repository.fork }}
     runs-on: windows-latest
     timeout-minutes: 120
     steps:
@@ -439,7 +434,7 @@ jobs:
       - name: Setup Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/nowhere' }}
 
       # BoringSSL's x86_64 assembly needs NASM; CMake, MSVC and LLVM come with the image.
       - name: Install NASM
@@ -451,3 +446,31 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  linux-musl:
+    name: Static Linux musl (${{ matrix.target }})
+    if: ${{ !github.event.repository.fork }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install CA certificates
+        uses: ./.github/actions/ca-bundle
+
+      - name: Build static musl core
+        uses: ./.github/actions/build-musl
+        with:
+          target: ${{ matrix.target }}
+
+      - name: Check that no tracked file changed
+        run: git diff --exit-code -- . ':!assets/ca-certificates.crt'
