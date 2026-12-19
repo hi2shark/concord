@@ -56,6 +56,8 @@ pub struct TlsOptions {
     pub name_cert_verify: Option<String>,
     /// SHA-256 certificate pin, hex with optional colons.
     pub fingerprint: Option<String>,
+    /// Match only the leaf DER and skip chain and name verification when a pin is set.
+    pub leaf_pin_only: bool,
     /// Client certificate and key: inline PEM text.
     pub certificate: Option<String>,
     pub private_key: Option<String>,

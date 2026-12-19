@@ -41,6 +41,7 @@ fn prefer_hybrid(mut provider: rustls::crypto::CryptoProvider) -> rustls::crypto
 pub(crate) struct PolicyKey {
     skip: bool,
     pin: Option<[u8; 32]>,
+    leaf_pin_only: bool,
     name_verify: Option<ServerName<'static>>,
 }
 
@@ -51,6 +52,7 @@ pub(crate) struct PolicyKey {
 pub struct CertPolicy {
     skip: bool,
     pin: Option<[u8; 32]>,
+    leaf_pin_only: bool,
     name_verify: Option<ServerName<'static>>,
     trust: Arc<TrustStore>,
     algs: WebPkiSupportedAlgorithms,
@@ -80,6 +82,7 @@ impl CertPolicy {
         Ok(Self {
             skip: options.skip_cert_verify,
             pin,
+            leaf_pin_only: options.leaf_pin_only,
             name_verify,
             trust,
             algs: provider().signature_verification_algorithms,
@@ -90,6 +93,7 @@ impl CertPolicy {
         PolicyKey {
             skip: self.skip,
             pin: self.pin,
+            leaf_pin_only: self.leaf_pin_only,
             name_verify: self.name_verify.clone(),
         }
     }
@@ -137,6 +141,18 @@ impl CertPolicy {
         server_name: &ServerName<'_>,
         now: UnixTime,
     ) -> Result<(), TlsError> {
+        if self.leaf_pin_only {
+            let leaf = chain.first().ok_or_else(|| {
+                TlsError::Certificate("certificate fingerprints do not match".into())
+            })?;
+            return if sha256_digest(&SHA256, leaf.as_ref()).as_ref() == pin {
+                Ok(())
+            } else {
+                Err(TlsError::Certificate(
+                    "certificate fingerprints do not match".into(),
+                ))
+            };
+        }
         let index = chain
             .iter()
             .position(|cert| sha256_digest(&SHA256, cert.as_ref()).as_ref() == pin)

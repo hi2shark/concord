@@ -23,6 +23,7 @@ enum Reads {
     Aligned,
     Buffered,
     Whole,
+    Exporter,
 }
 
 /// Connectors are built per node, and a profile can give thousands of nodes the same value.
@@ -219,6 +220,18 @@ impl TlsConnector {
     }
 
     pub fn tls12_only(options: TlsOptions, trust: Arc<TrustStore>) -> Result<Self, TlsError> {
+        Self::fixed_versions(options, trust, &[&rustls::version::TLS12])
+    }
+
+    pub fn tls13_only(options: TlsOptions, trust: Arc<TrustStore>) -> Result<Self, TlsError> {
+        Self::fixed_versions(options, trust, &[&rustls::version::TLS13])
+    }
+
+    fn fixed_versions(
+        options: TlsOptions,
+        trust: Arc<TrustStore>,
+        versions: &[&'static rustls::SupportedProtocolVersion],
+    ) -> Result<Self, TlsError> {
         let policy = Arc::new(CertPolicy::new(&options, trust)?);
         let client_auth = load_client_auth(&options)?;
         let alpn = options
@@ -226,13 +239,8 @@ impl TlsConnector {
             .iter()
             .map(|proto| proto.as_bytes().to_vec())
             .collect();
-        let config = rustls_backend::client_config_versions(
-            policy,
-            alpn,
-            client_auth,
-            &[&rustls::version::TLS12],
-            None,
-        )?;
+        let config =
+            rustls_backend::client_config_versions(policy, alpn, client_auth, versions, None)?;
         Ok(Self {
             server_name: options.server_name.filter(|name| !name.is_empty()),
             engine: Engine::Rustls(config),
@@ -312,6 +320,18 @@ impl TlsConnector {
         self.dialing_as(dial, sni_fallback, Reads::Whole).await
     }
 
+    pub async fn connect_with_exporter(
+        &self,
+        io: BoxStream,
+        sni_fallback: &str,
+    ) -> io::Result<(TlsConn, [u8; 32])> {
+        let (conn, exporter) = self
+            .connect_as_exporter(io, sni_fallback, Reads::Exporter)
+            .await?;
+        let exporter = exporter.ok_or_else(|| io::Error::other("tls: exporter missing"))?;
+        Ok((conn, exporter))
+    }
+
     async fn dialing_as<D, F>(
         &self,
         mut dial: D,
@@ -337,6 +357,17 @@ impl TlsConnector {
         sni_fallback: &str,
         reads: Reads,
     ) -> io::Result<TlsConn> {
+        self.connect_as_exporter(io, sni_fallback, reads)
+            .await
+            .map(|(conn, _)| conn)
+    }
+
+    async fn connect_as_exporter(
+        &self,
+        io: BoxStream,
+        sni_fallback: &str,
+        reads: Reads,
+    ) -> io::Result<(TlsConn, Option<[u8; 32]>)> {
         let name = self.resolve_name(sni_fallback)?;
         if let Some(lazy) = &self.ech {
             let inner = lazy
@@ -362,7 +393,7 @@ impl TlsConnector {
         io: BoxStream,
         name: ServerName<'static>,
         reads: Reads,
-    ) -> io::Result<TlsConn> {
+    ) -> io::Result<(TlsConn, Option<[u8; 32]>)> {
         let adopted = lock(&self.retry.adopted).clone();
         let connector = adopted.as_deref().unwrap_or(self);
         connector
@@ -398,25 +429,43 @@ impl TlsConnector {
         io: BoxStream,
         name: ServerName<'static>,
         reads: Reads,
-    ) -> io::Result<TlsConn> {
-        let aligned = reads == Reads::Aligned;
-        let mut conn = match &self.engine {
-            Engine::Rustls(config) if reads != Reads::Buffered => TlsConn::Record(Box::new(
-                rustls_backend::connect(config, name, io, aligned).await?,
-            )),
-            Engine::Rustls(config) => TlsConn::Buffered(crate::buffered::BufferedTls::rustls(
-                rustls_backend::connect_buffered(config, name, io).await?,
-            )),
-            Engine::Boring(connector) if aligned => connector.connect(name, io).await?,
-            Engine::Boring(connector) => connector.connect_buffered(name, io).await?,
-            Engine::Reality(client) | Engine::Jls(client) => {
-                TlsConn::Tls13(Box::new(client.connect(io, &name).await?))
+    ) -> io::Result<(TlsConn, Option<[u8; 32]>)> {
+        let aligned = matches!(reads, Reads::Aligned | Reads::Exporter);
+        let (mut conn, exporter) = match &self.engine {
+            Engine::Rustls(config) if reads == Reads::Exporter => {
+                let (records, exporter) =
+                    rustls_backend::connect_with_exporter(config, name, io, aligned).await?;
+                (TlsConn::Record(Box::new(records)), Some(exporter))
             }
+            Engine::Rustls(config) if reads != Reads::Buffered => (
+                TlsConn::Record(Box::new(
+                    rustls_backend::connect(config, name, io, aligned).await?,
+                )),
+                None,
+            ),
+            Engine::Rustls(config) => (
+                TlsConn::Buffered(crate::buffered::BufferedTls::rustls(
+                    rustls_backend::connect_buffered(config, name, io).await?,
+                )),
+                None,
+            ),
+            Engine::Boring(_) | Engine::Reality(_) | Engine::Jls(_) if reads == Reads::Exporter => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "tls: exporter requires the unbuffered rustls backend",
+                ));
+            }
+            Engine::Boring(connector) if aligned => (connector.connect(name, io).await?, None),
+            Engine::Boring(connector) => (connector.connect_buffered(name, io).await?, None),
+            Engine::Reality(client) | Engine::Jls(client) => (
+                TlsConn::Tls13(Box::new(client.connect(io, &name).await?)),
+                None,
+            ),
         };
         if !aligned {
             conn.set_unaligned();
         }
-        Ok(conn)
+        Ok((conn, exporter))
     }
 }
 

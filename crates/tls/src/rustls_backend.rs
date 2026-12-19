@@ -23,6 +23,8 @@ use crate::record::{Keys, RecordStream};
 use crate::record_io::RecordIo;
 use crate::trust::ConfigKey;
 
+pub(crate) const NOWHERE_EXPORTER_LABEL: &[u8] = b"EXPORTER-Nowhere-nw3-Auth";
+
 #[derive(Debug)]
 struct PolicyVerifier {
     policy: Arc<CertPolicy>,
@@ -139,32 +141,66 @@ pub(crate) async fn connect(
     io: BoxStream,
     aligned: bool,
 ) -> io::Result<RecordStream> {
+    let conn = UnbufferedClientConnection::new(config.clone(), name).map_err(tls_error)?;
+    let (records, _) = handshake_records(conn, io, aligned, false).await?;
+    Ok(records)
+}
+
+pub(crate) async fn connect_with_exporter(
+    config: &Arc<ClientConfig>,
+    name: ServerName<'static>,
+    io: BoxStream,
+    aligned: bool,
+) -> io::Result<(RecordStream, [u8; 32])> {
+    let conn = UnbufferedClientConnection::new(config.clone(), name).map_err(tls_error)?;
+    let (records, exporter) = handshake_records(conn, io, aligned, true).await?;
+    let exporter = exporter.ok_or_else(|| io::Error::other("tls: exporter missing"))?;
+    Ok((records, exporter))
+}
+
+async fn handshake_records<C: Unbuffered>(
+    conn: C,
+    io: BoxStream,
+    aligned: bool,
+    exporter: bool,
+) -> io::Result<(RecordStream, Option<[u8; 32]>)> {
     let mut io = if aligned {
         RecordIo::new(io)
     } else {
         RecordIo::unaligned(io)
     };
-    let conn = UnbufferedClientConnection::new(config.clone(), name).map_err(tls_error)?;
-    let handover = handshake(conn, &mut io).await?;
+    let handover = handshake(conn, &mut io, exporter).await?;
     let keys = Keys::from_rustls(handover.secrets, handover.kernel)?;
-    Ok(RecordStream::new(
-        io,
-        keys,
-        handover.alpn,
-        handover.leftover,
-        handover.early,
-    ))
+    let records = RecordStream::new(io, keys, handover.alpn, handover.leftover, handover.early);
+    Ok((records, handover.exporter))
 }
 
 /// The server side of [`connect`]: a config that allows secret extraction, and records
 /// aligned so that a caller can take the transport back at a record boundary.
 pub(crate) async fn accept(config: &Arc<ServerConfig>, io: BoxStream) -> io::Result<RecordStream> {
+    Ok(accept_inner(config, io, false).await?.0)
+}
+
+pub(crate) async fn accept_with_exporter(
+    config: &Arc<ServerConfig>,
+    io: BoxStream,
+) -> io::Result<(RecordStream, [u8; 32])> {
+    let (records, exporter) = accept_inner(config, io, true).await?;
+    let exporter = exporter.ok_or_else(|| io::Error::other("tls: exporter missing"))?;
+    Ok((records, exporter))
+}
+
+async fn accept_inner(
+    config: &Arc<ServerConfig>,
+    io: BoxStream,
+    exporter: bool,
+) -> io::Result<(RecordStream, Option<[u8; 32]>)> {
     let mut io = RecordIo::new(io);
     let conn = UnbufferedServerConnection::new(config.clone()).map_err(tls_error)?;
-    let handover = handshake(conn, &mut io).await?;
+    let handover = handshake(conn, &mut io, exporter).await?;
     let keys = Keys::from_rustls(handover.secrets, handover.kernel)?;
     let records = RecordStream::new(io, keys, handover.alpn, handover.leftover, handover.early);
-    Ok(records.serving())
+    Ok((records.serving(), handover.exporter))
 }
 
 const HANDSHAKE_READ: usize = 16 * 1024 + 2048 + 5;
@@ -198,6 +234,8 @@ trait Unbuffered {
     ) -> UnbufferedStatus<'c, 'i, Self::Data>;
     fn is_handshaking(&self) -> bool;
     fn alpn(&self) -> Option<Vec<u8>>;
+    fn is_tls13(&self) -> bool;
+    fn exporter(&self) -> Result<[u8; 32], rustls::Error>;
     fn into_kernel(self)
     -> Result<(ExtractedSecrets, KernelConnection<Self::Data>), rustls::Error>;
 }
@@ -218,6 +256,14 @@ impl Unbuffered for UnbufferedClientConnection {
 
     fn alpn(&self) -> Option<Vec<u8>> {
         self.alpn_protocol().map(<[u8]>::to_vec)
+    }
+
+    fn is_tls13(&self) -> bool {
+        self.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_3)
+    }
+
+    fn exporter(&self) -> Result<[u8; 32], rustls::Error> {
+        self.export_keying_material([0; 32], NOWHERE_EXPORTER_LABEL, None)
     }
 
     fn into_kernel(
@@ -245,6 +291,14 @@ impl Unbuffered for UnbufferedServerConnection {
         self.alpn_protocol().map(<[u8]>::to_vec)
     }
 
+    fn is_tls13(&self) -> bool {
+        self.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_3)
+    }
+
+    fn exporter(&self) -> Result<[u8; 32], rustls::Error> {
+        self.export_keying_material([0; 32], NOWHERE_EXPORTER_LABEL, None)
+    }
+
     fn into_kernel(
         self,
     ) -> Result<(ExtractedSecrets, KernelConnection<Self::Data>), rustls::Error> {
@@ -260,6 +314,7 @@ struct Handover<D> {
     alpn: Option<Vec<u8>>,
     leftover: Vec<u8>,
     early: Vec<u8>,
+    exporter: Option<[u8; 32]>,
 }
 
 fn encode<D>(
@@ -336,6 +391,7 @@ async fn send_alert<C: Unbuffered>(
 async fn handshake<C: Unbuffered>(
     mut conn: C,
     io: &mut RecordIo<BoxStream>,
+    exporter: bool,
 ) -> io::Result<Handover<C::Data>> {
     let mut incoming = vec![0u8; HANDSHAKE_READ];
     let mut used = 0;
@@ -422,6 +478,17 @@ async fn handshake<C: Unbuffered>(
         io.flush().await?;
     }
     let alpn = conn.alpn();
+    let exporter = if exporter {
+        if !conn.is_tls13() {
+            return Err(io::Error::other("tls: exporter requires TLS 1.3"));
+        }
+        if alpn.as_deref() != Some(&b"nw3"[..]) {
+            return Err(io::Error::other("tls: exporter requires ALPN nw3"));
+        }
+        Some(conn.exporter().map_err(tls_error)?)
+    } else {
+        None
+    };
     let (secrets, kernel) = conn.into_kernel().map_err(tls_error)?;
     incoming.truncate(used);
     Ok(Handover {
@@ -430,5 +497,6 @@ async fn handshake<C: Unbuffered>(
         alpn,
         leftover: incoming,
         early,
+        exporter,
     })
 }

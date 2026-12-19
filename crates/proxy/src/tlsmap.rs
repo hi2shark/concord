@@ -141,6 +141,7 @@ pub(crate) fn tls_options(
     Ok(TlsOptions {
         server_name: non_empty(&spec.sni),
         alpn: spec.alpn,
+        leaf_pin_only: false,
         tasks: Some(ctx.tasks.clone()),
         skip_cert_verify: tls.skip_cert_verify,
         name_cert_verify: non_empty(&tls.name_cert_verify),

@@ -5,6 +5,7 @@ mod decoy;
 mod ech_retry;
 mod ech_server;
 mod ech_server_records;
+mod exporter;
 mod hello;
 mod hello_utls;
 mod interop;

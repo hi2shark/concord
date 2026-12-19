@@ -116,6 +116,39 @@ fn a_leaf_pin_skips_chain_and_name_checks() {
 }
 
 #[test]
+fn leaf_pin_only_never_accepts_an_intermediate_pin() {
+    let ca = Ca::new();
+    let stranger = Ca::new();
+    let (leaf, intermediate) = stranger.with_intermediate(&["deep.test"]);
+    let options = TlsOptions {
+        fingerprint: Some(pin_of(&intermediate)),
+        leaf_pin_only: true,
+        ..TlsOptions::default()
+    };
+    assert!(verify(&policy(&ca, options), &leaf, "deep.test").is_err());
+}
+
+#[test]
+fn leaf_pin_only_changes_the_cached_policy_key() {
+    let ca = Ca::new();
+    let leaf = ca.leaf(&["node.test"]);
+    let options = TlsOptions {
+        fingerprint: Some(pin_of(leaf.leaf_der())),
+        ..TlsOptions::default()
+    };
+    let ordinary = policy(&ca, options.clone()).key();
+    let leaf_only = policy(
+        &ca,
+        TlsOptions {
+            leaf_pin_only: true,
+            ..options
+        },
+    )
+    .key();
+    assert_ne!(ordinary, leaf_only);
+}
+
+#[test]
 fn a_leaf_pin_matches_an_independently_precomputed_sha256_vector() {
     const FIXED_DER: &[u8] = &[
         0x30, 0x82, 0x01, 0x0a, 0x02, 0x82, 0x01, 0x01, 0xde, 0xad, 0xbe, 0xef, 0x01, 0x23, 0x45,

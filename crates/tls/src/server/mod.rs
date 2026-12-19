@@ -24,7 +24,8 @@ use rustls::client::danger::HandshakeSignatureValid;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::server::{
-    ClientHello, ResolvesServerCert, ServerConfig, VerifierBuilderError, WebPkiClientVerifier,
+    ClientHello, NoServerSessionStorage, ResolvesServerCert, ServerConfig, VerifierBuilderError,
+    WebPkiClientVerifier,
 };
 use rustls::sign::CertifiedKey;
 use rustls::{
@@ -82,6 +83,8 @@ pub enum ServerTlsError {
     },
     #[error("client-auth-cert: {0}")]
     Verifier(#[from] VerifierBuilderError),
+    #[error("{field}: TLS 1.3-only mode requires the rustls backend")]
+    UnsupportedBackend { field: &'static str },
     #[error("ech-key: {0}")]
     EchKey(#[from] EchKeyError),
     #[error("boringssl {field}: {source}")]
@@ -225,12 +228,21 @@ pub(super) struct ServerPolicy {
     pub(super) alpn: Vec<Vec<u8>>,
     pub(super) tls12_ciphers: Vec<u16>,
     pub(super) versions: &'static [&'static SupportedProtocolVersion],
+    pub(super) no_resumption: bool,
 }
 
 impl ServerPolicy {
     fn new(
         options: &ServerOptions<'_, impl Sized>,
         versions: &'static [&'static SupportedProtocolVersion],
+    ) -> Result<Self, ServerTlsError> {
+        Self::with_resumption(options, versions, false)
+    }
+
+    fn with_resumption(
+        options: &ServerOptions<'_, impl Sized>,
+        versions: &'static [&'static SupportedProtocolVersion],
+        no_resumption: bool,
     ) -> Result<Self, ServerTlsError> {
         let (verifier, client_cas) = client_verifier(options)?;
         let tls12_ciphers = provider()
@@ -247,6 +259,7 @@ impl ServerPolicy {
             alpn: options.alpn.clone(),
             tls12_ciphers,
             versions,
+            no_resumption,
         })
     }
 }
@@ -287,7 +300,27 @@ impl TlsServer {
     pub fn new(
         options: &ServerOptions<'_, impl Clone + Into<TcpCerts>>,
     ) -> Result<Self, ServerTlsError> {
-        let policy = ServerPolicy::new(options, rustls::DEFAULT_VERSIONS)?;
+        Self::build(options, rustls::DEFAULT_VERSIONS, false)
+    }
+
+    pub fn tls13_only(
+        options: &ServerOptions<'_, impl Clone + Into<TcpCerts>>,
+    ) -> Result<Self, ServerTlsError> {
+        static TLS13_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
+        Self::build(options, TLS13_ONLY, true)
+    }
+
+    fn build(
+        options: &ServerOptions<'_, impl Clone + Into<TcpCerts>>,
+        versions: &'static [&'static SupportedProtocolVersion],
+        no_resumption: bool,
+    ) -> Result<Self, ServerTlsError> {
+        if no_resumption && matches!(options.certs.clone().into(), TcpCerts::Ech(_)) {
+            return Err(ServerTlsError::UnsupportedBackend {
+                field: "tls13-only",
+            });
+        }
+        let policy = ServerPolicy::with_resumption(options, versions, no_resumption)?;
         match options.certs.clone().into() {
             TcpCerts::Ech(certs) => {
                 let server = BoringServer::new(&policy, certs)?;
@@ -316,6 +349,12 @@ impl TlsServer {
         rustls_server_config(options.certs.clone(), &policy)
     }
 
+    pub fn quic_tls13_only(options: &ServerOptions<'_>) -> Result<ServerConfig, ServerTlsError> {
+        static TLS13_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
+        let policy = ServerPolicy::with_resumption(options, TLS13_ONLY, true)?;
+        rustls_server_config(options.certs.clone(), &policy)
+    }
+
     pub async fn accept<S: Stream>(&self, stream: S) -> io::Result<ServerTls<S>> {
         match &self.backend {
             ServerBackend::Rustls { acceptor, .. } => Ok(ServerTls(ServerTlsInner::Rustls(
@@ -338,6 +377,20 @@ impl TlsServer {
             ServerBackend::Boring(server) => server.accept_records(stream).await,
         }
     }
+
+    pub async fn accept_with_exporter(&self, stream: BoxStream) -> io::Result<(TlsConn, [u8; 32])> {
+        match &self.backend {
+            ServerBackend::Rustls { records, .. } => {
+                let (records, exporter) =
+                    crate::rustls_backend::accept_with_exporter(records, stream).await?;
+                Ok((TlsConn::Record(Box::new(records)), exporter))
+            }
+            ServerBackend::Boring(_) => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "tls: exporter requires the unbuffered rustls backend",
+            )),
+        }
+    }
 }
 
 fn rustls_server_config(
@@ -350,6 +403,11 @@ fn rustls_server_config(
         .with_client_cert_verifier(policy.verifier.clone())
         .with_cert_resolver(certs);
     config.alpn_protocols = policy.alpn.clone();
+    if policy.no_resumption {
+        config.session_storage = Arc::new(NoServerSessionStorage {});
+        config.send_tls13_tickets = 0;
+        config.max_tls13_tickets = 0;
+    }
     Ok(config)
 }
 
