@@ -11,7 +11,7 @@ body:
     id: version
     attributes:
       label: Concord version
-      description: The release tag (`v1.2.3`) or the full commit hash of the current `main`.
+      description: The release tag (`v1.2.3`) or the full commit hash of the current `nowhere`.
     validations:
       required: true
   - type: input
@@ -60,7 +60,7 @@ body:
     attributes:
       label: Checks
       options:
-        - label: I reproduced this on the latest release or the current `main`.
+        - label: I reproduced this on the latest release or the current `nowhere`.
           required: true
         - label: I removed servers, passwords, UUIDs, keys and subscription URLs from the configuration and output.
           required: true

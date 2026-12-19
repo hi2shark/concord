@@ -27,7 +27,7 @@ permissions:
 jobs:
   advisories:
     name: Advisories
-    if: ${{ !github.event.repository.fork }}
+    if: ${{ github.repository == 'hi2shark/concord' }}
     runs-on: ubuntu-latest
     # The vendored-crate check builds xtask first.
     timeout-minutes: 30

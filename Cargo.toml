@@ -45,7 +45,7 @@ edition = "2024"
 rust-version = "1.100"
 license = "GPL-3.0-or-later"
 publish = false
-repository = "https://github.com/concord-net/concord"
+repository = "https://github.com/hi2shark/concord"
 
 [workspace.dependencies]
 concord-common = { path = "crates/common", default-features = false }

@@ -60,7 +60,7 @@ phone's link-bound rates are left out. Figures, method and
 
 ## Download And Verify
 
-From [Releases](https://github.com/concord-net/concord/releases), download `SHA256SUMS` and the build for your system
+From [Releases](https://github.com/hi2shark/concord/releases), download `SHA256SUMS` and the build for your system
 and CPU (x86_64 or aarch64). Each build comes as the executable on its own, which is all a profile needs unless it
 turns on `mesh.tailscale`, and as an archive that adds the Tailscale library. EasyTier is not in the releases; see
 [Usage](docs/usage.md) to build it. Linux builds require glibc, and macOS builds macOS 13 or later. The binaries are
@@ -80,7 +80,7 @@ Tailscale library beside the executable, which checks the library's hash.
 ## Build And Run
 
 ```sh
-git clone https://github.com/concord-net/concord
+git clone https://github.com/hi2shark/concord
 cd concord
 cargo build --release -p concord-desktop
 target/release/concord run -c config.yaml
