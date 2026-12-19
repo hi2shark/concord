@@ -38,12 +38,17 @@ impl TempCopy {
         self.dir.path().join(&self.name)
     }
 
+    pub fn dir(&self) -> &Path {
+        self.dir.path()
+    }
+
     pub fn manifest(&self) -> PathBuf {
         self.crate_dir().join("Cargo.toml")
     }
 }
 
-fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
+pub(crate) fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(to).map_err(|err| format!("{}: {err}", to.display()))?;
     let entries = std::fs::read_dir(from).map_err(|err| format!("{}: {err}", from.display()))?;
     for entry in entries {
         let entry = entry.map_err(|err| format!("{}: {err}", from.display()))?;

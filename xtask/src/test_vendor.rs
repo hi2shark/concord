@@ -8,13 +8,16 @@
 use std::ffi::OsString;
 use std::path::Path;
 
-use crate::vendor_cargo::{TempCopy, list_tests, push_skips, run_cargo};
+use crate::vendor_cargo::{TempCopy, copy_tree, list_tests, push_skips, run_cargo};
 
 struct Suite {
     name: &'static str,
     features: &'static str,
     patched: &'static [&'static str],
     siblings: &'static [&'static str],
+    /// Files omitted from the crates.io package that its library tests include, relative to the
+    /// repository root and to the temporary copy's root.
+    fixtures: &'static [(&'static str, &'static str)],
     skips: &'static [&'static str],
     /// Concord tests that a feature or `cfg` could drop from the build without failing it; the run
     /// fails if one is missing from the crate's test list.
@@ -27,6 +30,7 @@ const SUITES: &[Suite] = &[
         features: "full",
         patched: &["mio", "tokio"],
         siblings: &[],
+        fixtures: &[],
         skips: &[],
         gated: &[
             "runtime::scheduler::multi_thread::worker::concord_tests::single_self_notified_task_does_not_wake_parked_worker",
@@ -38,6 +42,7 @@ const SUITES: &[Suite] = &[
         features: "",
         patched: &["quinn-proto", "rustls", "tokio"],
         siblings: &[],
+        fixtures: &[],
         // vendor/PATCHES.md, quinn-proto: the patches change what these upstream tests expect.
         skips: &[
             "tests::ack_bundled_with_datagrams",
@@ -52,6 +57,7 @@ const SUITES: &[Suite] = &[
         features: "i-implement-a-third-party-backend-and-opt-into-breaking-changes",
         patched: &["h3", "mio", "quinn", "quinn-proto", "rustls", "tokio"],
         siblings: &["h3-quinn"],
+        fixtures: &[],
         // vendor/PATCHES.md, h3: the DATA drain hands out the truncated byte before the end.
         skips: &["frame::tests::poll_data_unexpected_end"],
         gated: &[],
@@ -63,6 +69,7 @@ const SUITES: &[Suite] = &[
         features: "device,tun",
         patched: &["gotatun", "mio", "tokio"],
         siblings: &[],
+        fixtures: &[],
         skips: &[],
         gated: &["udp::buffer::ready_groups_keep_family_order_and_packet_backpressure"],
     },
@@ -73,6 +80,7 @@ const SUITES: &[Suite] = &[
         features: "device,tun,mock_instant",
         patched: &["gotatun", "mio", "tokio"],
         siblings: &[],
+        fixtures: &[],
         skips: &[],
         gated: &["noise::tests::verify_cookie_reply"],
     },
@@ -81,6 +89,7 @@ const SUITES: &[Suite] = &[
         features: "os-poll,os-ext,net",
         patched: &["mio"],
         siblings: &[],
+        fixtures: &[],
         skips: &[],
         gated: &[
             #[cfg(windows)]
@@ -94,11 +103,31 @@ const SUITES: &[Suite] = &[
         features: "",
         patched: &["cpufeatures"],
         siblings: &[],
+        fixtures: &[],
         skips: &[],
         gated: &[
             #[cfg(all(windows, target_arch = "aarch64"))]
             "aarch64::concord_tests::windows_detection_answers_as_std_does",
         ],
+    },
+    Suite {
+        name: "rustls",
+        features: "",
+        patched: &["rustls"],
+        siblings: &[],
+        fixtures: &[
+            (
+                "vendor/test-fixtures/rustls/testdata",
+                "rustls/src/testdata",
+            ),
+            ("vendor/test-fixtures/rustls/test-ca", "test-ca"),
+        ],
+        // These read workspace-only JSON and fuzz corpora that the crates.io package excludes.
+        skips: &[
+            "crypto::aws_lc_rs::hpke::rfc_tests::check_test_vectors",
+            "msgs::message_test::test_read_fuzz_corpus",
+        ],
+        gated: &[],
     },
 ];
 
@@ -129,6 +158,9 @@ fn run_suite(root: &Path, suite: &Suite) -> Result<(), String> {
         format!("vendor/{} tests ({})", suite.name, suite.features)
     };
     let copy = TempCopy::new(root, suite.name, suite.siblings, &lock_path(suite.name))?;
+    for (from, to) in suite.fixtures {
+        copy_tree(&root.join(from), &copy.dir().join(to))?;
+    }
     let mut cargo_args: Vec<OsString> = vec!["test".into(), "--locked".into()];
     cargo_args.extend(["--manifest-path".into(), copy.manifest().into_os_string()]);
     cargo_args.push("--lib".into());
@@ -178,6 +210,9 @@ mod tests {
         for suite in SUITES {
             assert!(root.join(lock_path(suite.name)).is_file(), "{}", suite.name);
             assert!(suite.patched.contains(&suite.name), "{}", suite.name);
+            for (from, _) in suite.fixtures {
+                assert!(root.join(from).is_dir(), "{}", from);
+            }
             for name in suite.patched.iter().chain(suite.siblings) {
                 assert!(
                     root.join("vendor").join(name).join("Cargo.toml").is_file(),
