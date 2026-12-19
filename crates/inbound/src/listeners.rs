@@ -4,15 +4,15 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use concord_common::quota::{OwnedQuotaGuard, Quota};
-use concord_common::serve::{HeldUdp, InboundCx, ReloadOutcome, RunningUdpEndpoint, UdpServe};
+use concord_common::serve::{HeldUdp, InboundCx, ReloadOutcome, UdpServe};
 use concord_common::{Address, FlowHandler, InboundKind, Special, Tasks};
 use concord_platform::FdPressure;
 use socket2::{SockRef, TcpKeepalive};
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::Mutex;
 use tokio::task::{JoinError, JoinHandle};
 use tokio::time::timeout;
-use tokio_util::sync::{CancellationToken, DropGuard};
+use tokio_util::sync::CancellationToken;
 
 use crate::accept::accept_loop;
 use crate::bind::{BindHost, BindKey, bind_tcp, bind_udp, bind_udp_alone, resolve_host};
@@ -20,7 +20,9 @@ use crate::ctx::{
     Auth, Client, HANDSHAKE_TIMEOUT, ListenCtx, Live, Peer, Shared, Slot, Snapshot, TlsDialer,
     unmap_addr,
 };
-use crate::listener::{ListenerId, NamedListener, ProxyAuth, Service, Sockets, Tcp, Udp};
+use crate::listener::{
+    ListenerId, NamedListener, Port, ProxyAuth, Service, Sockets, Tcp, Udp, drain_stops,
+};
 use crate::socks_udp::AssocGate;
 use crate::spec::{Authenticator, CredentialPolicy, Keepalive, ListenSpec, Policy};
 use crate::transparent::{Transparent, handle_redir, handle_tproxy};
@@ -36,27 +38,9 @@ pub struct Bound {
 
 /// A port is kept across a reload while both of these stay the same.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PortKey {
-    bind: BindKey,
-    sockets: Sockets,
-}
-
-struct Port {
-    key: PortKey,
-    local: SocketAddr,
-    slot: Arc<Slot>,
-    tasks: Tasks,
-    // Signal shutdown before dropping the endpoint's reload sender.
-    _cancel: DropGuard,
-    endpoint: Option<RunningUdpEndpoint>,
-    handles: Vec<JoinHandle<()>>,
-    released: Option<oneshot::Receiver<()>>,
-}
-
-impl Port {
-    fn listening(&self) -> bool {
-        self.handles.iter().any(|task| !task.is_finished())
-    }
+pub(crate) struct PortKey {
+    pub(crate) bind: BindKey,
+    pub(crate) sockets: Sockets,
 }
 
 struct ListenerExit {
@@ -89,19 +73,6 @@ impl Drop for ListenerExit {
             tracing::error!("{label} listener task panicked at {local}");
         } else if !cancel.is_cancelled() {
             tracing::error!("{label} listener task exited unexpectedly at {local}");
-        }
-    }
-}
-
-async fn drain_stops(ports: Vec<Port>) {
-    // Drop every endpoint and cancellation guard before waiting for any port.
-    let draining: Vec<_> = ports.into_iter().map(|p| (p.handles, p.released)).collect();
-    for (handles, released) in draining {
-        for task in handles {
-            let _ = task.await;
-        }
-        if let Some(released) = released {
-            let _ = released.await;
         }
     }
 }
@@ -295,7 +266,10 @@ impl Listeners {
                 ports
                     .iter()
                     .filter(|port| port.listening())
-                    .map(|port| port.local)
+                    .flat_map(|port| match &port.background {
+                        Some(service) => service.local_addrs().to_vec(),
+                        None => vec![port.local],
+                    })
                     .collect()
             })
             .unwrap_or_default()
@@ -325,9 +299,38 @@ impl ListenerRuntime {
         let mut old = std::mem::take(running);
         let mut kept = Vec::new();
         let mut pending = Vec::new();
+        let mut backgrounds = Vec::new();
         let mut dropped = Vec::new();
         for want in wants.into_iter().map(Arc::new) {
             let mut previous = old.remove(&want.id).unwrap_or_default();
+            if want.service.background().is_some() {
+                let port = match previous.pop() {
+                    Some(port) if port.listening() => port,
+                    Some(port) => {
+                        dropped.push(port);
+                        backgrounds.push(want);
+                        continue;
+                    }
+                    None => {
+                        backgrounds.push(want);
+                        continue;
+                    }
+                };
+                let live = self.live(&want, 0, &port.tasks, &snapshot);
+                let applied = match (&port.background, want.service.background()) {
+                    (Some(service), Some(next)) => {
+                        service.reload(next, live.cx.clone()) == ReloadOutcome::Applied
+                    }
+                    _ => false,
+                };
+                if applied {
+                    kept.push((want, port, live));
+                    continue;
+                }
+                dropped.push(port);
+                backgrounds.push(want);
+                continue;
+            }
             let sockets = want.service.sockets();
             for bind in &want.binds {
                 let key = PortKey {
@@ -369,6 +372,8 @@ impl ListenerRuntime {
             }
         }
         drain_stops(rebinds).await;
+
+        self.start_backgrounds(backgrounds, running, tasks, &snapshot, &mut errors);
 
         for (want, key) in pending {
             match self.start(&want, key, tasks, &snapshot) {
@@ -535,11 +540,79 @@ impl ListenerRuntime {
             local,
             slot,
             tasks: tasks.clone(),
+            cancel: cancel.clone(),
             endpoint,
+            background: None,
             _cancel: cancel.drop_guard(),
             handles,
             released,
         })
+    }
+
+    fn start_background(
+        &self,
+        want: &Want,
+        tasks: &Tasks,
+        snapshot: &Arc<Snapshot>,
+    ) -> io::Result<Port> {
+        let service = want.service.background().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "not a background service")
+        })?;
+        let live = self.live(want, 0, tasks, snapshot);
+        let background = service.start(live.cx.clone())?;
+        let local = background
+            .local_addrs()
+            .first()
+            .copied()
+            .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
+        let cancel = tasks.child_token();
+        Ok(Port {
+            key: PortKey {
+                bind: BindKey {
+                    host: BindHost::Ip(std::net::Ipv4Addr::UNSPECIFIED.into()),
+                    port: 0,
+                    mptcp: false,
+                    mark: 0,
+                },
+                sockets: Sockets {
+                    tcp: Tcp::None,
+                    udp: Udp::None,
+                },
+            },
+            local,
+            slot: Arc::new(Slot::new(live)),
+            tasks: tasks.clone(),
+            cancel: cancel.clone(),
+            endpoint: None,
+            background: Some(background),
+            _cancel: cancel.drop_guard(),
+            handles: Vec::new(),
+            released: None,
+        })
+    }
+
+    fn start_backgrounds(
+        &self,
+        wants: Vec<Arc<Want>>,
+        running: &mut HashMap<ListenerId, Vec<Port>>,
+        tasks: &Tasks,
+        snapshot: &Arc<Snapshot>,
+        errors: &mut Vec<ListenError>,
+    ) {
+        for want in wants {
+            match self.start_background(&want, tasks, snapshot) {
+                Ok(port) => {
+                    tracing::info!("{} service started", want.label);
+                    running.entry(want.id.clone()).or_default().push(port);
+                }
+                Err(err) => errors.push(ListenError::new(
+                    want.id.clone(),
+                    &want.label,
+                    String::new(),
+                    err,
+                )),
+            }
+        }
     }
 }
 
@@ -714,6 +787,7 @@ async fn serve_conn(
                 .await;
             }
         }
+        Service::Background(_) => {}
     }
 }
 
@@ -954,7 +1028,9 @@ mod tests {
                 listeners.runtime.live(&want, 0, &tasks, &snapshot),
             )),
             tasks: tasks.clone(),
+            cancel: cancel.clone(),
             endpoint: None,
+            background: None,
             _cancel: cancel.drop_guard(),
             handles: vec![task],
             released: Some(released),

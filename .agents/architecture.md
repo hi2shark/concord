@@ -179,6 +179,10 @@ What the engine runs has one of three lifetimes, and a new service picks one:
   MITM's scheduled scripts. An apply opens them only while the core runs. Android's TUN comes and
   goes with `tun.start` and `tun.stop` instead, and its stop ends the run.
 
+A listener without its own bind address runs as a `BackgroundService`: the engine injects the socket factory, the
+service owns its sockets and tasks, and the listener keeps it across an identical reload or cancels and drains it
+before a changed replacement or a stop.
+
 A stop leaves established connections relaying. A new service starts and stops where the Go core's counterpart does;
 a departure needs a reason the Go behaviour is wrong for the host and an entry in `reference-choices.md`, as
 `dns.listen` has. `engine::lifecycle_tests` walks apply, start, stop and start again and fails when a port or a

@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::*;
 use concord_common::serve::{
-    InboundCx, OnUdp, Protocol, ReloadOutcome, StartedUdp, UdpEndpoint, UdpEndpointService,
+    BackgroundReload, BackgroundService, BackgroundServiceHandle, InboundCx, OnUdp, Protocol,
+    ReloadOutcome, StartedBackgroundService, StartedUdp, UdpEndpoint, UdpEndpointService,
     UdpReload, UdpServe,
 };
 use concord_common::{InboundKind, Tasks};
@@ -334,5 +335,92 @@ async fn an_endpoint_keeps_its_socket_on_compatible_reload_rebinds_on_change_and
     assert!(
         StdUdpSocket::bind(addr).is_ok(),
         "the UDP port is still held"
+    );
+}
+
+struct LifecycleBackground {
+    key: u64,
+    starts: Arc<AtomicUsize>,
+    stops: Arc<AtomicUsize>,
+}
+
+impl BackgroundService for LifecycleBackground {
+    fn start(
+        self: Arc<Self>,
+        cx: Arc<InboundCx>,
+        _sockets: Option<&Arc<dyn concord_common::SocketFactory>>,
+    ) -> io::Result<StartedBackgroundService<Self>> {
+        self.starts.fetch_add(1, Ordering::SeqCst);
+        let key = self.key;
+        let (tx, mut rx) = watch::channel((self.clone(), cx));
+        let reload: BackgroundReload<Self> = Box::new(move |next, cx| {
+            if next.key != key || tx.send((next.clone(), cx)).is_err() {
+                return ReloadOutcome::Rebind;
+            }
+            ReloadOutcome::Applied
+        });
+        let stops = self.stops.clone();
+        let serve = UdpServe::in_task(Box::pin(async move {
+            let _stopped = BackgroundStop(stops);
+            while rx.changed().await.is_ok() {}
+        }));
+        Ok(StartedBackgroundService { reload, serve })
+    }
+}
+
+struct BackgroundStop(Arc<AtomicUsize>);
+
+impl Drop for BackgroundStop {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn background(key: u64, starts: &Arc<AtomicUsize>, stops: &Arc<AtomicUsize>) -> Service {
+    Service::Background(BackgroundServiceHandle::new(
+        LifecycleBackground {
+            key,
+            starts: starts.clone(),
+            stops: stops.clone(),
+        },
+        None,
+    ))
+}
+
+#[tokio::test]
+async fn nowhere_egress_background_applies_preserves_replaces_and_stops_without_binding() {
+    let starts = Arc::new(AtomicUsize::new(0));
+    let stops = Arc::new(AtomicUsize::new(0));
+    let (listeners, fake) = (Listeners::new(), Fake::echo());
+    let wanted = |key| {
+        let mut listener = named("egress", loopback(0), background(key, &starts, &stops));
+        listener.binds.clear();
+        vec![listener]
+    };
+    assert!(apply(&listeners, wanted(1), &fake).await.is_empty());
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    assert!(listeners.bound().await.is_empty());
+    assert!(
+        listeners
+            .local_addrs(&ListenerId::Named("egress".into()))
+            .await
+            .is_empty()
+    );
+
+    assert!(apply(&listeners, wanted(1), &fake).await.is_empty());
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    assert_eq!(stops.load(Ordering::SeqCst), 0);
+
+    assert!(apply(&listeners, wanted(2), &fake).await.is_empty());
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
+    assert_eq!(stops.load(Ordering::SeqCst), 1);
+
+    stop_listeners(&listeners).await;
+    assert_eq!(stops.load(Ordering::SeqCst), 2);
+    assert!(
+        listeners
+            .local_addrs(&ListenerId::Named("egress".into()))
+            .await
+            .is_empty()
     );
 }

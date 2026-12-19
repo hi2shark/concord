@@ -1,9 +1,17 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use concord_common::serve::{OnUdp, Protocol, UdpEndpointService};
-use concord_common::{Address, Special};
+use concord_common::serve::{
+    BackgroundServiceHandle, OnUdp, Protocol, RunningBackgroundService, RunningUdpEndpoint,
+    UdpEndpointService,
+};
+use concord_common::{Address, Special, Tasks};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
+use crate::ctx::Slot;
+use crate::listeners::PortKey;
 use crate::{ListenSpec, ListenerKind};
 
 /// What a listener is keyed by across reloads: the fixed ports by their kind, a profile's
@@ -66,6 +74,7 @@ pub enum Service {
         target: Address,
     },
     Protocol(Protocol),
+    Background(BackgroundServiceHandle),
 }
 
 /// The sockets a service needs; a change here or in the address rebinds the port.
@@ -102,6 +111,52 @@ impl Sockets {
     }
 }
 
+/// A running port, including a background service that owns sockets outside the listener layer.
+pub(crate) struct Port {
+    pub(crate) key: PortKey,
+    pub(crate) local: SocketAddr,
+    pub(crate) slot: Arc<Slot>,
+    pub(crate) tasks: Tasks,
+    pub(crate) cancel: CancellationToken,
+    pub(crate) _cancel: DropGuard,
+    pub(crate) endpoint: Option<RunningUdpEndpoint>,
+    pub(crate) background: Option<RunningBackgroundService>,
+    pub(crate) handles: Vec<JoinHandle<()>>,
+    pub(crate) released: Option<oneshot::Receiver<()>>,
+}
+
+impl Port {
+    pub(crate) fn listening(&self) -> bool {
+        self.handles.iter().any(|task| !task.is_finished())
+            || self
+                .background
+                .as_ref()
+                .is_some_and(|service| !service.is_finished())
+    }
+}
+
+pub(crate) async fn drain_stops(ports: Vec<Port>) {
+    // Drop every endpoint and cancellation guard before waiting for any port.
+    let draining: Vec<_> = ports
+        .into_iter()
+        .map(|p| {
+            p.cancel.cancel();
+            (p.handles, p.released, p.background)
+        })
+        .collect();
+    for (handles, released, background) in draining {
+        if let Some(background) = background {
+            background.stop().await;
+        }
+        for task in handles {
+            let _ = task.await;
+        }
+        if let Some(released) = released {
+            let _ = released.await;
+        }
+    }
+}
+
 impl Service {
     pub(crate) fn sockets(&self) -> Sockets {
         let (tcp, udp) = match self {
@@ -119,6 +174,7 @@ impl Service {
                     Some(OnUdp::Endpoint(_)) => Udp::Endpoint,
                 },
             ),
+            Service::Background(_) => (Tcp::None, Udp::None),
         };
         Sockets { tcp, udp }
     }
@@ -129,6 +185,13 @@ impl Service {
                 udp: Some(OnUdp::Endpoint(service)),
                 ..
             }) => Some(service),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn background(&self) -> Option<&BackgroundServiceHandle> {
+        match self {
+            Service::Background(service) => Some(service),
             _ => None,
         }
     }
@@ -151,6 +214,9 @@ impl Service {
             ListenerKind::Socks => Service::Socks { auth, udp: true },
             ListenerKind::Redir => Service::Redir { udp: true },
             ListenerKind::TProxy => Service::TProxy { udp: true },
+            ListenerKind::Nowhere | ListenerKind::NowhereEgress => {
+                unreachable!("profile-only listener has no global port")
+            }
         }
     }
 }

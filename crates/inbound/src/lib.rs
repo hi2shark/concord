@@ -37,15 +37,19 @@ pub enum ListenerKind {
     Socks,
     Redir,
     TProxy,
+    Nowhere,
+    NowhereEgress,
 }
 
 impl ListenerKind {
-    pub const ALL: [ListenerKind; 5] = [
+    pub const ALL: [ListenerKind; 7] = [
         ListenerKind::Mixed,
         ListenerKind::Http,
         ListenerKind::Socks,
         ListenerKind::Redir,
         ListenerKind::TProxy,
+        ListenerKind::Nowhere,
+        ListenerKind::NowhereEgress,
     ];
 
     pub fn label(self) -> &'static str {
@@ -55,6 +59,8 @@ impl ListenerKind {
             ListenerKind::Socks => "SOCKS",
             ListenerKind::Redir => "Redirect",
             ListenerKind::TProxy => "TProxy",
+            ListenerKind::Nowhere => "Nowhere",
+            ListenerKind::NowhereEgress => "NowhereEgress",
         }
     }
 
@@ -66,6 +72,8 @@ impl ListenerKind {
             ListenerKind::Socks => "DEFAULT-SOCKS",
             ListenerKind::Redir => "DEFAULT-REDIR",
             ListenerKind::TProxy => "DEFAULT-TPROXY",
+            ListenerKind::Nowhere => "DEFAULT-NOWHERE",
+            ListenerKind::NowhereEgress => "DEFAULT-NOWHERE-EGRESS",
         }
     }
 }
@@ -78,6 +86,7 @@ impl ListenSpec {
             ListenerKind::Socks => self.socks_port,
             ListenerKind::Redir => self.redir_port,
             ListenerKind::TProxy => self.tproxy_port,
+            ListenerKind::Nowhere | ListenerKind::NowhereEgress => None,
         }
     }
 }
