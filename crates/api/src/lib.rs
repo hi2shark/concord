@@ -11,7 +11,7 @@ mod stream;
 mod watch;
 
 pub use bus::EventBus;
-pub use concord_common::Origin;
+pub use concord_common::{CORE_VERSION, Origin};
 pub use concord_engine::{
     ControllerCors, DelayTarget, IpCidr, RuleView, StatusRanges, TunPatch as ConfigTunUpdate,
     UpdateRequest as ConfigUpdate,

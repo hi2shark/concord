@@ -77,6 +77,12 @@ pub const PRODUCT_NAME: &str = match option_env!("CONCORD_PRODUCT_NAME") {
     None => "Concord",
 };
 
+/// Version reported by the core; release builds set `CONCORD_BUILD_VERSION` from the tag.
+pub const CORE_VERSION: &str = match option_env!("CONCORD_BUILD_VERSION") {
+    Some(version) if !version.is_empty() => version,
+    _ => env!("CARGO_PKG_VERSION"),
+};
+
 pub use addr::{Address, Host, IpVersion, Network, ip4p_target};
 pub use clock::ClockOffset;
 pub use meta::{

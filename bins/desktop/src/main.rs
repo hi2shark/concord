@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use concord_api::{Control, ControlOptions, EventBus, LogBridge};
+use concord_api::{CORE_VERSION, Control, ControlOptions, EventBus, LogBridge};
 use concord_engine::{Engine, EngineConfig};
 use concord_ipc::{FramedChannel, Token};
 use concord_rpc::Server;
@@ -128,7 +128,7 @@ fn control(errors_to_stderr: bool, profile_controller: bool) -> Arc<Control> {
         ControlOptions {
             privileged: is_privileged(),
             capabilities: Vec::new(),
-            build: env!("CARGO_PKG_VERSION").to_owned(),
+            build: CORE_VERSION.to_owned(),
             profile_controller,
         },
     )

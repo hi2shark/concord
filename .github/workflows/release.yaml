@@ -36,34 +36,43 @@ jobs:
       - name: Install CA certificates
         uses: ./.github/actions/ca-bundle
 
-      - name: Build static musl core
-        uses: ./.github/actions/build-musl
-        with:
-          target: ${{ matrix.target }}
-          out-dir: dist
-
-      - name: Package
+      - name: Resolve version
+        id: version
         shell: bash
         run: |
           if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_TYPE" == tag ]]; then
-            raw=${GITHUB_REF_NAME#v}
-            if [[ "$raw" =~ ^(.+)\+([0-9]+)$ ]]; then
-              version="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
-            else
-              version="$raw"
+            pattern='^v([0-9]+\.[0-9]+\.[0-9]+)-([0-9]+\.[0-9]+\.[0-9]+)(\.[1-9][0-9]*)?$'
+            if [[ ! "$GITHUB_REF_NAME" =~ $pattern ]]; then
+              echo "Invalid release tag '$GITHUB_REF_NAME': expected v<upstream-version>-<nowhere-version>[.<rebuild>]" >&2
+              exit 1
             fi
+            version="${GITHUB_REF_NAME#v}"
           else
-            version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
-            version="$version-${GITHUB_SHA::7}"
+            base=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+            version="$base-${GITHUB_SHA::7}"
           fi
           if [[ ! "$version" =~ ^[[:alnum:]][[:alnum:].+_-]*$ ]]; then
             echo "Unsafe release version: $version" >&2
             exit 1
           fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Build static musl core
+        uses: ./.github/actions/build-musl
+        with:
+          target: ${{ matrix.target }}
+          out-dir: dist
+          build-version: ${{ steps.version.outputs.version }}
+
+      - name: Package
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
           cp LICENSE THIRD_PARTY_NOTICES.md dist/
           mkdir archives
           cd dist
-          archive="../archives/concord-v$version-$TARGET"
+          archive="../archives/concord-v$VERSION-$TARGET"
           tar -czf "$archive.tar.gz" concord LICENSE THIRD_PARTY_NOTICES.md
           cp -p concord "$archive"
 
@@ -131,6 +140,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          pattern='^v([0-9]+\.[0-9]+\.[0-9]+)-([0-9]+\.[0-9]+\.[0-9]+)(\.[1-9][0-9]*)?$'
+          if [[ ! "$GITHUB_REF_NAME" =~ $pattern ]]; then
+            echo "Invalid release tag '$GITHUB_REF_NAME': expected v<upstream-version>-<nowhere-version>[.<rebuild>]" >&2
+            exit 1
+          fi
+          upstream="${BASH_REMATCH[1]}"
+          nowhere="${BASH_REMATCH[2]}"
+          rebuild="${BASH_REMATCH[3]#.}"
+          notes="Static Linux musl binaries (jemalloc) built on Concord v${upstream} with Nowhere v${nowhere} (NW3). Built without libconcord_tsnet/easytier dynamic plugins."
+          if [[ -n "$rebuild" ]]; then
+            notes="Rebuild #${rebuild}. $notes"
+          fi
           targets=(x86_64-unknown-linux-musl aarch64-unknown-linux-musl)
           files=()
           for target in "${targets[@]}"; do
@@ -149,6 +170,6 @@ jobs:
           sha256sum "${files[@]}" | cmp - SHA256SUMS
           set -- "${files[@]}"
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "${GITHUB_REF_NAME%%+*}" \
-            --notes "Static Linux musl binaries (jemalloc) with Nowhere v3.6.2 (NW3). Built without libconcord_tsnet/easytier dynamic plugins." \
+            --title "$GITHUB_REF_NAME" \
+            --notes "$notes" \
             "$@" SHA256SUMS

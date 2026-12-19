@@ -52,7 +52,7 @@ impl<C: PlatformHost> Core<C> {
             ControlOptions {
                 privileged: false,
                 capabilities: CAPABILITIES.map(String::from).to_vec(),
-                build: env!("CARGO_PKG_VERSION").to_owned(),
+                build: concord_common::CORE_VERSION.to_owned(),
                 profile_controller: false,
             },
         );
