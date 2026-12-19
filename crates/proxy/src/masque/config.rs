@@ -86,6 +86,7 @@ impl Config {
                 obfs: ObfsSpec::None,
                 hop: None,
                 tasks: ctx.tasks.clone(),
+                socket_wrap: None,
             },
             tls,
             sni,

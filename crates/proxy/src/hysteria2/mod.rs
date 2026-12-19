@@ -312,11 +312,14 @@ pub(crate) fn transport(
         stream_window,
         conn_window,
         peer_bounded_send,
+        send_window: None,
         idle: MAX_IDLE,
         keep_alive: Some(KEEP_ALIVE),
         datagram_frame: DATAGRAM_FRAME,
         streams,
         mtu_discovery: true,
+        initial_mtu: None,
+        mtu_discovery_upper_bound: None,
         congestion,
     }
 }
@@ -417,6 +420,7 @@ fn build_hy2(
         obfs: obfs_spec(opts)?,
         hop,
         tasks: ctx.tasks.clone(),
+        socket_wrap: None,
     };
     Ok(Arc::new_cyclic(|me| Hysteria2 {
         me: me.clone(),

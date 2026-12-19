@@ -216,11 +216,14 @@ fn transport(opts: &HysteriaOpts) -> Transport {
         stream_window,
         conn_window,
         peer_bounded_send: true,
+        send_window: None,
         idle: MAX_IDLE,
         keep_alive: Some(KEEP_ALIVE),
         datagram_frame: DATAGRAM_FRAME,
         streams: None,
         mtu_discovery: !opts.disable_mtu_discovery,
+        initial_mtu: None,
+        mtu_discovery_upper_bound: None,
         congestion: None,
     }
 }
@@ -326,6 +329,7 @@ pub(crate) fn build(
         obfs,
         hop,
         tasks: ctx.tasks.clone(),
+        socket_wrap: None,
     };
     Ok(Arc::new(Hysteria {
         info: link

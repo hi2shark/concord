@@ -60,6 +60,7 @@ pub(super) fn dial(
         obfs: ObfsSpec::None,
         hop: None,
         tasks: ctx.tasks.clone(),
+        socket_wrap: None,
     });
     Ok(Arc::new(move || {
         let link = link.clone();

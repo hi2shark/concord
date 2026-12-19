@@ -280,6 +280,7 @@ fn client_link(
         },
         obfs: ObfsSpec::None,
         hop: None,
+        socket_wrap: None,
     }
 }
 

@@ -72,6 +72,8 @@ impl InboxSlot {
 /// without its own deadline gets this as a whole-handshake bound.
 pub(crate) const HANDSHAKE_IDLE: Duration = Duration::from_secs(5);
 const CLIENT_CID_LENGTH: usize = 0;
+type SocketWrap =
+    Arc<dyn Fn(Arc<dyn AsyncUdpSocket>) -> io::Result<Arc<dyn AsyncUdpSocket>> + Send + Sync>;
 
 fn client_endpoint_config() -> EndpointConfig {
     let mut config = EndpointConfig::default();
@@ -129,6 +131,7 @@ pub(crate) struct QuicLink {
     pub(crate) obfs: ObfsSpec,
     pub(crate) hop: Option<Hop>,
     pub(crate) tasks: Tasks,
+    pub(crate) socket_wrap: Option<SocketWrap>,
 }
 
 pub(crate) fn quic_crypto(
@@ -271,13 +274,24 @@ impl QuicLink {
     /// carries hysteria2, tuic and shadowquic: in order within a family, and the other
     /// family after a short head start.
     pub(crate) async fn connect_any(&self, cx: &DialCx<'_>) -> io::Result<QuicConn> {
+        self.connect_any_endpoint(cx, client_endpoint_config())
+            .await
+    }
+
+    pub(crate) async fn connect_any_endpoint(
+        &self,
+        cx: &DialCx<'_>,
+        endpoint: EndpointConfig,
+    ) -> io::Result<QuicConn> {
         if self.egress.via().is_some() {
-            return self.connect(cx).await;
+            let proxy_cx = DialCx::new(cx.env, Initiator::Proxy, cx.deadline);
+            let remote = resolve_server(&proxy_cx, &self.server, self.egress.version()).await?;
+            return self.connect_to(cx, remote, endpoint).await;
         }
         let proxy_cx = DialCx::new(cx.env, Initiator::Proxy, cx.deadline);
         let sockets = &cx.env.sockets;
         dial_each(&proxy_cx, &self.server, self.egress.version(), |addr| {
-            self.connect_to(cx, sockets.ip4p(addr), client_endpoint_config())
+            self.connect_to(cx, sockets.ip4p(addr), endpoint.clone())
         })
         .await
     }
@@ -294,6 +308,13 @@ impl QuicLink {
             .await
     }
 
+    fn wrap_socket(&self, raw: Arc<dyn AsyncUdpSocket>) -> io::Result<Arc<dyn AsyncUdpSocket>> {
+        match &self.socket_wrap {
+            Some(wrap) => wrap(raw),
+            None => Ok(raw),
+        }
+    }
+
     async fn handshake(
         &self,
         cx: &DialCx<'_>,
@@ -302,6 +323,7 @@ impl QuicLink {
         remote: SocketAddr,
         endpoint_config: EndpointConfig,
     ) -> io::Result<QuicConn> {
+        let raw = self.wrap_socket(raw)?;
         let socket = wrap_socket(
             raw,
             &self.obfs,
@@ -389,6 +411,7 @@ where
 )]
 mod tests {
     use std::net::Ipv4Addr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
 
     use concord_quic::{QuicStream, transport_config};
@@ -513,6 +536,7 @@ mod tests {
             obfs: ObfsSpec::None,
             hop: None,
             tasks: tracked.tasks.clone(),
+            socket_wrap: None,
         };
         let env = crate::testing::test_env();
         let conn = link
@@ -526,6 +550,61 @@ mod tests {
             matches!(closed, quinn::ConnectionError::ApplicationClosed(_)),
             "{closed}"
         );
+        drop(conn);
+        assert!(tracked.ended_within(Duration::from_secs(5)).await);
+    }
+
+    #[tokio::test]
+    async fn connect_on_wraps_the_socket_exactly_once() {
+        let (server, port) = quic_server(b"h3", |socket| socket);
+        let peer = tokio::spawn(async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            conn.closed().await
+        });
+        let tracked = crate::testing::Tracked::new();
+        let wraps = Arc::new(AtomicUsize::new(0));
+        let counted = wraps.clone();
+        let options = TlsOptions {
+            server_name: Some("localhost".to_string()),
+            alpn: vec!["h3".to_string()],
+            skip_cert_verify: true,
+            ..TlsOptions::default()
+        };
+        let link = QuicLink {
+            egress: crate::node::Egress::new("q", &Default::default()),
+            server: Address::new("127.0.0.1", port),
+            server_name: Some("localhost".to_string()),
+            crypto: Crypto::Rustls(
+                concord_tls::quic_client_config(
+                    &options,
+                    TrustStore::new(b"", Vec::new()),
+                    &["h3"],
+                )
+                .unwrap(),
+            ),
+            transport: LinkTransport::Fixed(Arc::new(transport_config())),
+            obfs: ObfsSpec::None,
+            hop: None,
+            tasks: tracked.tasks.clone(),
+            socket_wrap: Some(Arc::new(move |socket| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Ok(socket)
+            })),
+        };
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let remote = std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let env = crate::testing::test_env();
+        let conn = link
+            .connect_on(&DialCx::new(&env, Initiator::Other, None), socket, remote)
+            .await
+            .unwrap();
+        assert_eq!(wraps.load(Ordering::SeqCst), 1);
+        tracked.stop();
+        let closed = crate::testing::settled(peer).await;
+        assert!(matches!(
+            closed,
+            quinn::ConnectionError::ApplicationClosed(_)
+        ));
         drop(conn);
         assert!(tracked.ended_within(Duration::from_secs(5)).await);
     }

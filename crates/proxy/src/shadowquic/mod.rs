@@ -254,12 +254,15 @@ fn transport(opts: &ShadowQuicOpts) -> Transport {
         stream_window: or_default(opts.recv_window_conn, STREAM_WINDOW),
         conn_window: or_default(opts.recv_window, CONN_WINDOW),
         peer_bounded_send: true,
+        send_window: None,
         idle: MAX_IDLE,
         keep_alive: (opts.keep_alive_interval > 0)
             .then(|| Duration::from_millis(u64::from(opts.keep_alive_interval))),
         datagram_frame: datagram_frame(opts),
         streams: Some(or_default(opts.max_open_streams, DEFAULT_STREAMS)),
         mtu_discovery: !opts.disable_mtu_discovery,
+        initial_mtu: None,
+        mtu_discovery_upper_bound: None,
         congestion: None,
     }
 }
@@ -328,6 +331,7 @@ pub(crate) fn build(
         obfs: ObfsSpec::None,
         hop: None,
         tasks: ctx.tasks.clone(),
+        socket_wrap: None,
     };
     Ok(Arc::new(ShadowQuic {
         info: link

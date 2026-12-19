@@ -45,6 +45,7 @@ pub(super) fn link(
         obfs: ObfsSpec::None,
         hop: None,
         tasks: ctx.tasks.clone(),
+        socket_wrap: None,
     })
 }
 
@@ -66,11 +67,14 @@ fn transport(opts: &NaiveOpts) -> Result<Arc<quinn::TransportConfig>, BuildError
         stream_window: concord_quic::or_default(opts.stream_receive_window, STREAM_WINDOW),
         conn_window: concord_quic::or_default(opts.quic_session_receive_window, SESSION_WINDOW),
         peer_bounded_send: false,
+        send_window: None,
         idle: concord_quic::MAX_IDLE,
         keep_alive: Some(KEEP_ALIVE),
         datagram_frame: DATAGRAM_FRAME,
         streams: None,
         mtu_discovery: true,
+        initial_mtu: None,
+        mtu_discovery_upper_bound: None,
         congestion,
     }
     .build())

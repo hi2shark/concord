@@ -32,6 +32,7 @@ pub fn bbr_window(cwnd: u32) -> u64 {
 pub struct Transport {
     pub stream_window: u64,
     pub conn_window: u64,
+    pub send_window: Option<u64>,
     /// Raises quinn's local `send_window` from its 10 MB default to a bounded per-connection
     /// backpressure cap derived from `stream_window` and `conn_window`.
     pub peer_bounded_send: bool,
@@ -43,6 +44,8 @@ pub struct Transport {
     /// The concurrent bidirectional and unidirectional streams the peer may open.
     pub streams: Option<u64>,
     pub mtu_discovery: bool,
+    pub initial_mtu: Option<u16>,
+    pub mtu_discovery_upper_bound: Option<u16>,
     pub congestion: Option<Arc<dyn ControllerFactory + Send + Sync>>,
 }
 
@@ -64,7 +67,9 @@ impl Transport {
             .keep_alive_interval(self.keep_alive)
             .stream_receive_window(varint(self.stream_window))
             .receive_window(conn_window);
-        configure_datagrams(&mut config, self.datagram_frame);
+        if self.datagram_frame != 0 {
+            configure_datagrams(&mut config, self.datagram_frame);
+        }
         if self.peer_bounded_send {
             config.send_window(self.peer_bounded_send_window());
         }
@@ -73,8 +78,18 @@ impl Transport {
                 .max_concurrent_bidi_streams(varint(streams))
                 .max_concurrent_uni_streams(varint(streams));
         }
-        if !self.mtu_discovery {
+        if let Some(send_window) = self.send_window {
+            config.send_window(send_window);
+        }
+        if let Some(initial_mtu) = self.initial_mtu {
+            config.initial_mtu(initial_mtu);
+        }
+        if !self.mtu_discovery && self.mtu_discovery_upper_bound.is_none() {
             config.mtu_discovery_config(None);
+        } else if let Some(upper_bound) = self.mtu_discovery_upper_bound {
+            let mut discovery = quinn::MtuDiscoveryConfig::default();
+            discovery.upper_bound(upper_bound);
+            config.mtu_discovery_config(Some(discovery));
         }
         if let Some(factory) = self.congestion {
             config.congestion_controller_factory(factory);
@@ -111,11 +126,14 @@ mod tests {
             stream_window,
             conn_window,
             peer_bounded_send,
+            send_window: None,
             idle: MAX_IDLE,
             keep_alive: None,
             datagram_frame: 1400,
             streams: None,
             mtu_discovery: false,
+            initial_mtu: None,
+            mtu_discovery_upper_bound: None,
             congestion: None,
         }
     }
@@ -160,6 +178,18 @@ mod tests {
             sample_transport(128 * 1024 * 1024, 256 * 1024 * 1024, true).peer_bounded_send_window(),
             CONN_WINDOW
         );
+    }
+
+    #[test]
+    fn optional_transport_limits_reach_quinn() {
+        let mut transport = sample_transport(STREAM_WINDOW, CONN_WINDOW, false);
+        transport.send_window = Some(32 * 1024 * 1024);
+        transport.initial_mtu = Some(1200);
+        transport.mtu_discovery_upper_bound = Some(1440);
+        let debug = format!("{:?}", transport.build());
+        assert!(debug.contains("send_window: 33554432"), "{debug}");
+        assert!(debug.contains("initial_mtu: 1200"), "{debug}");
+        assert!(debug.contains("upper_bound: 1440"), "{debug}");
     }
 
     fn tls_configs() -> (Arc<QuicServerConfig>, Arc<QuicClientConfig>) {

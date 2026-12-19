@@ -170,11 +170,14 @@ fn transport(
         stream_window: or_default(opts.recv_window_conn, STREAM_WINDOW),
         conn_window: or_default(opts.recv_window, CONN_WINDOW),
         peer_bounded_send: true,
+        send_window: None,
         idle: MAX_IDLE,
         keep_alive: Some(heartbeat),
         datagram_frame: u64::try_from(frame).unwrap_or(u64::MAX),
         streams: Some(u64::from(max_open + max_open.div_ceil(10))),
         mtu_discovery: !opts.disable_mtu_discovery,
+        initial_mtu: None,
+        mtu_discovery_upper_bound: None,
         congestion: controller(&opts.congestion_controller, &opts.bbr_profile, opts.cwnd),
     }
     .build()
@@ -275,6 +278,7 @@ pub(crate) fn build(
         obfs: ObfsSpec::None,
         hop: None,
         tasks: ctx.tasks.clone(),
+        socket_wrap: None,
     };
     let shared = Arc::new(Shared {
         link,
