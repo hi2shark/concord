@@ -778,3 +778,98 @@ fn a_bad_query_pair_is_skipped_or_refuses_the_link_as_mihomo_reads_that_query() 
     assert_eq!(ssr("remarks=bm9kZQ")[0]["name"], "node");
     assert!(ssr("remarks=bm9kZQ&bad=%zz").is_empty());
 }
+
+const NW3_KEY: &str = "0123456789abcdef0123456789abcdef";
+
+#[test]
+fn nowhere_links_decode_nw3_options_and_defaults() {
+    let read = decode_link(&format!(
+        "nowhere://{NW3_KEY}@portal.example?net=udp&morph=0&grade=full&cipher=chacha&udp=target&sni=cdn.example&pin={}&insecure=1&alpn=nw3#NW3",
+        "ab".repeat(32)
+    ));
+    assert_eq!(read.len(), 1);
+    let node = &read[0];
+    assert_eq!(node["name"], "NW3");
+    assert_eq!(node["type"], "nowhere");
+    assert_eq!(node["password"], NW3_KEY);
+    assert_eq!(node["port"], "443");
+    assert_eq!(node["net"], "udp");
+    assert_eq!(node["morph"], false);
+    assert_eq!(node["grade"], "full");
+    assert_eq!(node["cipher"], "chacha");
+    assert_eq!(node["udp-mode"], "target");
+    assert_eq!(node["sni"], "cdn.example");
+    assert_eq!(node["pin"], "ab".repeat(32));
+    assert_eq!(node["skip-cert-verify"], true);
+    assert_eq!(node["alpn"], json!(["nw3"]));
+
+    let defaults = decode_link(&format!("nowhere://{NW3_KEY}@portal.example:8443#default"));
+    assert_eq!(defaults[0]["port"], "8443");
+    assert_eq!(defaults[0]["net"], "tcp");
+    assert_eq!(defaults[0]["udp"], true);
+    assert!(defaults[0].get("morph").is_none());
+    assert!(defaults[0].get("alpn").is_none());
+}
+
+#[test]
+fn nowhere_query_uses_literal_keys_first_values_and_strict_escapes() {
+    let read = decode_link(&format!(
+        "nowhere://%30{}@[2001:db8::1]:2006?net=udp&net=invalid&morph=1&morph=0&sni=relay%2Eexample&unknown=%zz&pin=none&insecure=0#first",
+        &NW3_KEY[1..]
+    ));
+    assert_eq!(read.len(), 1);
+    assert_eq!(read[0]["server"], "2001:db8::1");
+    assert_eq!(read[0]["password"], NW3_KEY);
+    assert_eq!(read[0]["net"], "udp");
+    assert_eq!(read[0]["morph"], true);
+    assert_eq!(read[0]["sni"], "relay.example");
+    assert!(read[0].get("pin").is_none());
+    assert!(read[0].get("skip-cert-verify").is_none());
+    for suffix in ["?net=%ZZ", "?net=%ff", "?morph=2", "?morph=", "?net=quic"] {
+        assert!(decode_link(&format!("nowhere://{NW3_KEY}@portal.example{suffix}")).is_empty());
+    }
+    assert!(decode_link(&format!("nowhere://{NW3_KEY}@portal.example?%6eet=quic")).len() == 1);
+}
+
+#[test]
+fn nowhere_links_skip_nw2_and_malformed_credentials() {
+    for line in [
+        "nowhere://legacy-key@portal.example?up=tcp&down=tcp&alpn=nw2".to_string(),
+        format!("nowhere://{NW3_KEY}@portal.example?net=udp&up=tcp"),
+        format!("nowhere://{NW3_KEY}@portal.example?alpn=nw2&morph=1"),
+        format!("nowhere://{NW3_KEY}:password@portal.example"),
+        "nowhere://portal.example".to_string(),
+        format!("nowhere://{}@portal.example", "A".repeat(32)),
+    ] {
+        assert!(decode_link(&line).is_empty(), "{line}");
+    }
+}
+
+#[test]
+fn nowhere_links_encode_the_upstream_canonical_form() {
+    let proxy = json!({"name":"NW3 node", "type":"nowhere", "server":"portal.example",
+        "port":443, "password":NW3_KEY, "net":"udp", "morph":true,
+        "grade":"full", "cipher":"chacha", "udp-mode":"target", "sni":"cdn.example",
+        "pin":"ab".repeat(32), "skip-cert-verify":true});
+    let link = encode_link(&object(proxy));
+    assert_eq!(
+        link,
+        format!(
+            "nowhere://{NW3_KEY}@portal.example:443?cipher=chacha&grade=full&insecure=1&morph=1&net=udp&pin={}&sni=cdn.example&udp=target#NW3%20node",
+            "ab".repeat(32)
+        )
+    );
+    let read = decode_link(&link);
+    assert_eq!(read.len(), 1);
+    assert_eq!(read[0]["password"], NW3_KEY);
+    assert_eq!(read[0]["net"], "udp");
+    assert_eq!(read[0]["udp-mode"], "target");
+
+    let plain = encode_link(&object(json!({"name":"plain", "type":"nowhere",
+        "server":"portal.example", "port":443, "password":NW3_KEY, "morph":false,
+        "grade":"full", "cipher":"chacha"})));
+    assert_eq!(
+        plain,
+        format!("nowhere://{NW3_KEY}@portal.example:443?morph=0&net=tcp#plain")
+    );
+}

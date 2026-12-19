@@ -9,17 +9,17 @@ use crate::Map;
 use crate::lenient::scalar_text;
 
 #[derive(Clone, Copy)]
-struct Fields<'a>(Option<&'a Map>);
+pub(super) struct Fields<'a>(pub(super) Option<&'a Map>);
 
 impl<'a> Fields<'a> {
-    fn str(self, key: &str) -> String {
+    pub(super) fn str(self, key: &str) -> String {
         self.0
             .and_then(|map| map.get(key))
             .and_then(scalar_text)
             .unwrap_or_default()
     }
 
-    fn flag(self, key: &str) -> bool {
+    pub(super) fn flag(self, key: &str) -> bool {
         match self.0.and_then(|map| map.get(key)) {
             Some(Value::Bool(flag)) => *flag,
             Some(Value::String(text)) => text == "true",
@@ -107,6 +107,7 @@ pub fn encode_share_link(proxy: &Map) -> String {
         "anytls" => anytls(f),
         "naive" => naive(f),
         "mieru" => mieru(f),
+        "nowhere" => super::nowhere::encode_nowhere(f),
         _ => String::new(),
     }
 }

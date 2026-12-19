@@ -1,5 +1,6 @@
 mod decode;
 mod encode;
+mod nowhere;
 mod plain_url;
 mod shadowsocks;
 mod urlx;

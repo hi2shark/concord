@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
+use super::nowhere::decode_nowhere;
 use super::plain_url;
 use super::shadowsocks::{decode_ss, decode_ssr};
 use super::urlx::{Link, bracketed, decode_base64_std, decode_base64_url, unique_name};
@@ -127,6 +128,7 @@ fn decode_line(
         "anytls" => plain_url::anytls(line, names, out),
         "naive+https" | "naive+quic" => plain_url::naive(scheme, line, names, out),
         "mierus" => decode_mieru(line, names, out),
+        "nowhere" => decode_nowhere(line, names, out),
         _ => {}
     }
 }
