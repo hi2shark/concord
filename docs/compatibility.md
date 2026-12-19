@@ -68,6 +68,17 @@ mihomo; a key that only uses one, such as `copy: *domain`, is still unknown.
 
 ## Deliberate Differences
 
+Nowhere `v3.6.2` NW3 is supported as a Vector outbound (`proxies: type: nowhere`), a Portal inbound
+(`listeners: type: nowhere`, including `net: both` and `egress: true`) and an Egress inbound
+(`listeners: type: nowhere-egress`). It speaks only NW3: `nw2` links are skipped and `nw2` or other
+unsupported node options isolate that node with a warning; unsupported listener options skip that listener.
+Invalid NW3 keys, transport selections, certificate pairs and certificate pins reject the profile.
+The `nowhere://` share-link codec follows clash-meta-nw and the v3.6.2 encoder. Runtime limits use the
+v3.6.2 defaults and are not changed by `NOW_*` environment variables. Portal without `egress: true` exits
+directly; SOCKS5 upstream exits and rate limiting are outside this integration. A Portal certificate
+generated when `certificate` and `private-key` are omitted is kept across reloads, so pinned clients
+continue to connect.
+
 | Behaviour | mihomo | Concord |
 |---|---|---|
 | A node of an unsupported type, or one whose options cannot be built | The whole profile fails, or, for options checked when connecting, the node's connections fail | The node is set aside with a warning |
