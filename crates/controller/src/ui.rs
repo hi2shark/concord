@@ -7,6 +7,8 @@ use ::http::{Method, Request, Response, StatusCode};
 use hyper::body::Incoming;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 
+use concord_common::Tasks;
+
 use crate::http::{self, Body};
 
 const MAX_UI_FILE_BYTES: u64 = 32 * 1024 * 1024;
@@ -20,9 +22,10 @@ pub fn matches(path: &str) -> bool {
     path == "/ui" || path.starts_with("/ui/")
 }
 
-pub async fn serve(root: &Path, request: &Request<Incoming>) -> Response<Body> {
+pub async fn serve(root: &Path, tasks: &Tasks, request: &Request<Incoming>) -> Response<Body> {
     serve_path(
         root,
+        tasks,
         request.method(),
         request.uri().path(),
         MAX_UI_FILE_BYTES,
@@ -30,7 +33,13 @@ pub async fn serve(root: &Path, request: &Request<Incoming>) -> Response<Body> {
     .await
 }
 
-async fn serve_path(root: &Path, method: &Method, path: &str, max_bytes: u64) -> Response<Body> {
+async fn serve_path(
+    root: &Path,
+    tasks: &Tasks,
+    method: &Method,
+    path: &str,
+    max_bytes: u64,
+) -> Response<Body> {
     if method != Method::GET && method != Method::HEAD {
         let mut response = http::error(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed");
         response
@@ -47,9 +56,9 @@ async fn serve_path(root: &Path, method: &Method, path: &str, max_bytes: u64) ->
     };
     let trailing_slash = path.ends_with('/');
     let root = root.to_path_buf();
-    let loaded =
-        tokio::task::spawn_blocking(move || load(&root, &segments, trailing_slash, max_bytes))
-            .await;
+    let loaded = tasks
+        .spawn_blocking(move || load(&root, &segments, trailing_slash, max_bytes))
+        .await;
     match loaded {
         Ok(Ok(Load::File(file))) => file_response(method, file),
         Ok(Ok(Load::Redirect(location))) => redirect(&location),
@@ -220,9 +229,12 @@ fn redirect(location: &str) -> Response<Body> {
 mod tests {
     use super::*;
     use http_body_util::BodyExt;
+    use tokio_util::sync::CancellationToken;
+    use tokio_util::task::TaskTracker;
 
     async fn request(root: &Path, method: Method, path: &str) -> Response<Body> {
-        serve_path(root, &method, path, MAX_UI_FILE_BYTES).await
+        let tasks = Tasks::current(TaskTracker::new(), CancellationToken::new());
+        serve_path(root, &tasks, &method, path, MAX_UI_FILE_BYTES).await
     }
 
     async fn body(response: Response<Body>) -> Vec<u8> {
@@ -415,11 +427,12 @@ mod tests {
     #[tokio::test]
     async fn a_file_over_the_size_cap_is_refused() {
         let dir = fixture();
+        let tasks = Tasks::current(TaskTracker::new(), CancellationToken::new());
         fs::write(dir.path().join("large.txt"), b"12345").unwrap();
-        let response = serve_path(dir.path(), &Method::GET, "/ui/large.txt", 4).await;
+        let response = serve_path(dir.path(), &tasks, &Method::GET, "/ui/large.txt", 4).await;
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
         fs::write(dir.path().join("large.txt"), b"1234").unwrap();
-        let response = serve_path(dir.path(), &Method::GET, "/ui/large.txt", 4).await;
+        let response = serve_path(dir.path(), &tasks, &Method::GET, "/ui/large.txt", 4).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()[header::CONTENT_LENGTH], "4");
     }

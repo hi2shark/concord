@@ -181,7 +181,7 @@ async fn answer(
     }
     #[cfg(feature = "external-ui")]
     let mut response = if !ui_dir.as_os_str().is_empty() && ui::matches(request.uri().path()) {
-        ui::serve(ui_dir, &request).await
+        ui::serve(ui_dir, &routes.sessions, &request).await
     } else if http::authorized(secret, &headers, request.uri()) {
         routes.handle(request).await
     } else {
