@@ -7,6 +7,7 @@ use serde_json::Value;
 mod jls;
 mod masquerade;
 mod mieru;
+mod nowhere;
 mod quic;
 mod reality;
 mod shadow_tls;
@@ -54,6 +55,8 @@ pub const LISTENER_TYPES: &[&str] = &[
     "shadowquic",
     "anytls",
     "mieru",
+    "nowhere",
+    "nowhere-egress",
     "sudoku",
     "trusttunnel",
 ];
@@ -335,7 +338,11 @@ fn parse_listener(map: &Map, platform: Platform) -> R<(ListenerDef, Vec<Ignored>
     f.require("name");
     f.unset()?;
     let name = f.string("name")?;
-    let binds = base_binds(&mut f)?;
+    let mut binds = if type_name == "nowhere-egress" {
+        Binds::None
+    } else {
+        base_binds(&mut f)?
+    };
     let rule = f.opt_string("rule")?.filter(|rule| !rule.is_empty());
     let proxy = f.opt_string("proxy")?.filter(|proxy| !proxy.is_empty());
     let routing_mark = f.mark("routing-mark")?;
@@ -365,6 +372,12 @@ fn parse_listener(map: &Map, platform: Platform) -> R<(ListenerDef, Vec<Ignored>
         "hysteria2-realm" => ListenerKind::Hysteria2Realm(hysteria2_realm_server(&mut f)?),
         "anytls" => ListenerKind::AnyTls(anytls_server(&mut f)?),
         "mieru" => ListenerKind::Mieru(mieru_server(&mut f, &binds)?),
+        "nowhere" => nowhere::portal(&mut f)?,
+        "nowhere-egress" => {
+            let (kind, egress_binds) = nowhere::egress(&mut f)?;
+            binds = egress_binds;
+            kind
+        }
         "shadowquic" => ListenerKind::ShadowQuic(Box::new(shadowquic_server(&mut f)?)),
         "tuic" => {
             let tls = quic_tls(&mut f)?;

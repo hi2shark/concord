@@ -1,5 +1,8 @@
 use indexmap::IndexMap;
 
+mod nowhere;
+pub use nowhere::{NowhereMorphCipher, NowhereMorphGrade, NowhereNet, NowhereOpts, NowhereUdpMode};
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum IpVersionPref {
     #[default]
@@ -677,6 +680,7 @@ pub enum ProxyKind {
     Ssh(SshOpts),
     ShadowQuic(Box<ShadowQuicOpts>),
     Naive(Box<NaiveOpts>),
+    Nowhere(Box<NowhereOpts>),
     EasyTier(Box<super::EasyTierOpts>),
 }
 
@@ -707,6 +711,7 @@ impl ProxyKind {
             ProxyKind::Ssh(_) => "ssh",
             ProxyKind::ShadowQuic(_) => "shadowquic",
             ProxyKind::Naive(_) => "naive",
+            ProxyKind::Nowhere(_) => "nowhere",
             ProxyKind::EasyTier(_) => "easytier",
         }
     }
@@ -739,6 +744,7 @@ impl ProxyKind {
             ProxyKind::Ssh(o) => Some((&o.server, o.port)),
             ProxyKind::ShadowQuic(o) => Some((&o.server, o.port)),
             ProxyKind::Naive(o) => Some((&o.server, o.port)),
+            ProxyKind::Nowhere(o) => Some((&o.server, o.port)),
         }
     }
 }

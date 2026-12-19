@@ -10,6 +10,7 @@ use self::tls::{
 mod easytier;
 mod masque;
 mod naive;
+pub(crate) mod nowhere;
 mod transport;
 use self::transport::{shadow_tls_opts, smux_opts, transport};
 mod wireguard;
@@ -52,6 +53,7 @@ pub const T1_PROXY_TYPES: &[&str] = &[
     "rematch",
     "gost-relay",
     "naive",
+    "nowhere",
     "easytier",
 ];
 pub const T2_PROXY_TYPES: &[&str] = &["tailscale", "zerotier", "sudoku", "trusttunnel"];
@@ -219,6 +221,7 @@ fn parse_typed(
         "ssh" => ProxyKind::Ssh(parse_ssh(f)?),
         "shadowquic" => ProxyKind::ShadowQuic(Box::new(parse_shadowquic(f)?)),
         "naive" => ProxyKind::Naive(Box::new(naive::parse(f, caps)?)),
+        "nowhere" => ProxyKind::Nowhere(Box::new(nowhere::parse(f)?)),
         "easytier" => ProxyKind::EasyTier(Box::new(easytier::parse(f)?)),
         _ => return quarantine("'type': unknown proxy type"),
     };

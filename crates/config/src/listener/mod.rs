@@ -15,6 +15,7 @@ use crate::error::{ConfigError, Result};
 use crate::net::PortRange;
 use crate::protocol::mieru_credentials;
 
+pub use crate::proxy::{NowhereMorphCipher, NowhereMorphGrade, NowhereNet, NowhereUdpMode};
 pub use parse::{LISTENER_TYPES, from_general, read};
 pub use tunnel::{HostPort, TunnelDef};
 
@@ -41,10 +42,14 @@ pub struct ListenerDef {
 pub enum Binds {
     /// `listen` and `port`. No ranges binds one port the system chooses, as an empty mihomo
     /// `port` does.
-    Ports { ip: IpAddr, ports: Vec<PortRange> },
+    Ports {
+        ip: IpAddr,
+        ports: Vec<PortRange>,
+    },
     /// The comma-separated `host:port` list of `ss-config`, `vmess-config` and
     /// `tuic-server`.
     Addrs(Vec<SocketAddr>),
+    None,
 }
 
 impl Binds {
@@ -57,6 +62,7 @@ impl Binds {
                 .map(|port| SocketAddr::new(*ip, port))
                 .collect(),
             Binds::Addrs(addrs) => addrs.clone(),
+            Binds::None => Vec::new(),
         }
     }
 }
@@ -80,6 +86,8 @@ pub enum ListenerKind {
     AnyTls(AnyTlsServer),
     Mieru(MieruServer),
     ShadowQuic(Box<ShadowQuicServer>),
+    Nowhere(NowhereServer),
+    NowhereEgress(NowhereEgressServer),
 }
 
 impl ListenerKind {
@@ -102,6 +110,8 @@ impl ListenerKind {
             ListenerKind::AnyTls(_) => "anytls",
             ListenerKind::Mieru(_) => "mieru",
             ListenerKind::ShadowQuic(_) => "shadowquic",
+            ListenerKind::Nowhere(_) => "nowhere",
+            ListenerKind::NowhereEgress(_) => "nowhere-egress",
         }
     }
 }
@@ -504,6 +514,84 @@ pub struct ShadowQuicServer {
     pub cwnd: u32,
     pub bbr_profile: String,
     pub mux: MuxServer,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NowherePortalNet {
+    #[default]
+    Tcp,
+    Udp,
+    Both,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NowhereServer {
+    pub password: String,
+    pub certificate: String,
+    pub private_key: String,
+    pub net: NowherePortalNet,
+    pub egress: bool,
+    pub morph: bool,
+    pub cipher: crate::proxy::NowhereMorphCipher,
+    pub grade: crate::proxy::NowhereMorphGrade,
+    pub udp_mode: crate::proxy::NowhereUdpMode,
+    pub congestion_controller: String,
+    pub cwnd: u32,
+}
+
+impl Default for NowhereServer {
+    fn default() -> Self {
+        Self {
+            password: String::new(),
+            certificate: String::new(),
+            private_key: String::new(),
+            net: NowherePortalNet::default(),
+            egress: false,
+            morph: true,
+            cipher: crate::proxy::NowhereMorphCipher::default(),
+            grade: crate::proxy::NowhereMorphGrade::default(),
+            udp_mode: crate::proxy::NowhereUdpMode::default(),
+            congestion_controller: String::new(),
+            cwnd: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NowhereEgressServer {
+    pub server: String,
+    pub port: u16,
+    pub password: String,
+    pub net: crate::proxy::NowhereNet,
+    pub sni: String,
+    pub pin: String,
+    pub skip_cert_verify: bool,
+    pub morph: bool,
+    pub cipher: crate::proxy::NowhereMorphCipher,
+    pub grade: crate::proxy::NowhereMorphGrade,
+    pub udp_mode: crate::proxy::NowhereUdpMode,
+    pub congestion_controller: String,
+    pub cwnd: u32,
+}
+
+impl Default for NowhereEgressServer {
+    fn default() -> Self {
+        Self {
+            server: String::new(),
+            port: 0,
+            password: String::new(),
+            net: crate::proxy::NowhereNet::Udp,
+            sni: String::new(),
+            pin: String::new(),
+            skip_cert_verify: false,
+            morph: true,
+            cipher: crate::proxy::NowhereMorphCipher::default(),
+            grade: crate::proxy::NowhereMorphGrade::default(),
+            udp_mode: crate::proxy::NowhereUdpMode::default(),
+            congestion_controller: String::new(),
+            cwnd: 0,
+        }
+    }
 }
 
 /// Everything a profile opens besides the fixed ports of the general section.

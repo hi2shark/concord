@@ -36,6 +36,7 @@ pub(crate) fn inbound_notice(path: impl Into<String>, key: &str) -> Notice {
 
 pub(crate) fn close_binds(binds: &mut Binds, platform: Platform) -> bool {
     match binds {
+        Binds::None => false,
         Binds::Addrs(addrs) => {
             let before = addrs.len();
             addrs.retain(|addr| !refused(platform, addr.port()));

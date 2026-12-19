@@ -7,6 +7,9 @@ mod warn;
 
 pub use easytier::{EasyTierOpts, EasyTierPeer};
 pub use openvpn::{OPENVPN_AUTHS, OPENVPN_CIPHERS, OpenVpnOpts, normalize_openvpn_cipher};
+pub(crate) use parse::nowhere::{
+    validate_key as validate_nowhere_key, validate_pin as validate_nowhere_pin,
+};
 pub use parse::{Capabilities, T0_PROXY_TYPES, T1_PROXY_TYPES, T2_PROXY_TYPES, parse_proxy};
 pub use types::*;
 pub(crate) use warn::proxy_notes;
