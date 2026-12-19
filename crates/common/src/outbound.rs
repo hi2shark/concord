@@ -48,6 +48,7 @@ pub enum OutboundKind {
     ShadowQuic,
     Naive,
     EasyTier,
+    Nowhere,
 }
 
 impl OutboundKind {
@@ -83,6 +84,7 @@ impl OutboundKind {
             OutboundKind::ShadowQuic => "ShadowQuic",
             OutboundKind::Naive => "Naive",
             OutboundKind::EasyTier => "EasyTier",
+            OutboundKind::Nowhere => "Nowhere",
         }
     }
 
@@ -123,7 +125,8 @@ impl OutboundKind {
             | OutboundKind::Mieru
             | OutboundKind::AnyTls
             | OutboundKind::ShadowQuic
-            | OutboundKind::Naive => false,
+            | OutboundKind::Naive
+            | OutboundKind::Nowhere => false,
         }
     }
 }
@@ -650,12 +653,18 @@ impl<'a> DialCx<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::OutboundKind::{Compatible, Direct, Masque, OpenVpn, Tailscale, WireGuard};
+    use super::OutboundKind::{Compatible, Direct, Masque, Nowhere, OpenVpn, Tailscale, WireGuard};
 
     #[test]
     fn direct_and_the_tunnel_outbounds_are_l3() {
         for kind in [Direct, Compatible, WireGuard, Masque, OpenVpn, Tailscale] {
             assert!(kind.is_l3(), "{kind:?}");
         }
+    }
+
+    #[test]
+    fn nowhere_is_a_remote_outbound_with_the_adapter_wire_name() {
+        assert_eq!(Nowhere.wire_name(), "Nowhere");
+        assert!(!Nowhere.is_l3());
     }
 }

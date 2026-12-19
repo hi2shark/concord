@@ -27,10 +27,11 @@ pub enum InboundKind {
     ShadowQuic,
     Tunnel,
     Tailscale,
+    Nowhere,
 }
 
 impl InboundKind {
-    pub const ALL: [InboundKind; 21] = [
+    pub const ALL: [InboundKind; 22] = [
         InboundKind::Http,
         InboundKind::Https,
         InboundKind::Socks4,
@@ -52,6 +53,7 @@ impl InboundKind {
         InboundKind::ShadowQuic,
         InboundKind::Tunnel,
         InboundKind::Tailscale,
+        InboundKind::Nowhere,
     ];
 
     /// mihomo's `C.Type.String()` (`constant/metadata.go`).
@@ -78,6 +80,7 @@ impl InboundKind {
             InboundKind::ShadowQuic => "ShadowQuic",
             InboundKind::Tunnel => "Tunnel",
             InboundKind::Tailscale => "Tailscale",
+            InboundKind::Nowhere => "Nowhere",
         }
     }
 
@@ -105,6 +108,7 @@ impl InboundKind {
             InboundKind::ShadowQuic => "SHADOWQUIC",
             InboundKind::Tunnel => "TUNNEL",
             InboundKind::Tailscale => "TAILSCALE",
+            InboundKind::Nowhere => "NOWHERE",
         }
     }
 }
@@ -218,7 +222,8 @@ impl FlowMeta {
             | InboundKind::AnyTls
             | InboundKind::Mieru
             | InboundKind::ShadowQuic
-            | InboundKind::Tunnel => self.inbound.addr,
+            | InboundKind::Tunnel
+            | InboundKind::Nowhere => self.inbound.addr,
             InboundKind::Tun | InboundKind::Redir | InboundKind::TProxy => match &self.dst {
                 Address::Socket(addr) => Some(*addr),
                 Address::Domain(..) => None,
@@ -347,5 +352,21 @@ mod tests {
         let named = flow(InboundKind::Tun, None, Address::new("example.com", 443));
         assert_eq!(named.arrived_at(), None);
         assert_eq!(flow(InboundKind::Inner, None, dst).arrived_at(), None);
+    }
+
+    #[test]
+    fn nowhere_is_listed_and_arrived_at_its_listener_address() {
+        assert!(InboundKind::ALL.contains(&InboundKind::Nowhere));
+        assert_eq!(InboundKind::Nowhere.wire_name(), "Nowhere");
+        assert_eq!(InboundKind::Nowhere.rule_name(), "NOWHERE");
+        assert_eq!(
+            flow(
+                InboundKind::Nowhere,
+                Some("127.0.0.1:7893"),
+                Address::new("example.com", 443),
+            )
+            .arrived_at(),
+            Some("127.0.0.1:7893".parse().unwrap())
+        );
     }
 }
