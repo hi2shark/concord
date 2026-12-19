@@ -11,6 +11,9 @@ repository.workspace = true
 [lib]
 doctest = false
 
+[features]
+external-ui = []
+
 [dependencies]
 concord-common = { workspace = true }
 serde = { workspace = true }

@@ -659,7 +659,10 @@ mod tests {
         let empty = "external-ui: \"\"\nexternal-controller-tls: \"\"\ntun:\n  dns-mode: \"\"\nsniffer:\n  sniffing: null\n  port-whitelist: []\n";
         assert!(loaded_warnings(empty).is_empty());
         let set = "external-ui: ui\ntun:\n  endpoint-independent-nat: true\n";
+        #[cfg(not(feature = "external-ui"))]
         assert_eq!(loaded_warnings(set).len(), 2);
+        #[cfg(feature = "external-ui")]
+        assert_eq!(loaded_warnings(set).len(), 1);
     }
 
     #[test]

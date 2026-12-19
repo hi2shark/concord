@@ -83,7 +83,8 @@ continue to connect.
 |---|---|---|
 | A node of an unsupported type, or one whose options cannot be built | The whole profile fails, or, for options checked when connecting, the node's connections fail | The node is set aside with a warning |
 | `listeners`, `tunnels`, `ss-config`, `vmess-config` and `tuic-server` | Opened when the profile loads | Opened when the host starts the listeners, as with the ports, and closed when it stops them; `concord run` starts them at once. See Partial Support for what they serve |
-| `external-controller-tls`, `-unix`, `-pipe`, `external-ui` and `external-doh-server` | Opened | Never opened; the host opens listeners through the API |
+| `external-controller-tls`, `-unix`, `-pipe` and `external-doh-server` | Opened | Never opened; the host opens listeners through the API |
+| `external-ui` | Downloads and serves a dashboard | Opt-in through the Cargo feature `external-ui`, disabled by default and enabled in static Linux musl builds for OpenClash. Serves static files only in standalone mode when `external-ui` is set. `external-ui-url` and `external-ui-name` are unsupported; there is no automatic download |
 | `external-controller`, `secret` and `external-controller-cors` | Read from the profile | Read from the profile when Concord runs on its own (`concord run`). An app that embeds Concord sets them itself, and the profile's values are ignored, noted at `info` |
 | Dashboard changes in an app that embeds Concord | mihomo's embedded builds refuse `PUT`/`PATCH /configs`, `PATCH /rules/disable` and the geo update | Allowed, except `PUT /configs` and `tun` in `PATCH /configs`, which belong to the app; the app is told of every change so it stays in step |
 | Dial retries | Up to 10 per connection within 5 s | One dial per connection, as in sing-box. After a node-level failure, an unpinned smart group can try up to four more members within the same 5 s (five attempts in all) |
@@ -276,8 +277,11 @@ their names in the connection's chain. They are not listed among the proxies.
 Concord serves the Clash REST and WebSocket API, in mihomo's shapes, for dashboards such as metacubexd, zashboard and yacd, with the same
 paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differences:
 
-- Not served, answered with status 501: `/restart`, `/upgrade` (core, UI and geo), `/debug`, `/storage` and `/ui`
-  (there is no `external-ui`).
+- Not served, answered with status 501: `/restart`, `/upgrade` (core, UI and geo), `/debug` and `/storage`.
+- `/ui` serves static files only when built with the Cargo feature `external-ui` and `external-ui` is set in standalone
+  mode; otherwise it answers 501, including in embedded mode. `external-ui-url` and `external-ui-name` are not
+  implemented (no automatic download).
+  Each static file is capped at 32 MiB; a request for a larger file answers 413.
 - `PATCH /configs` changes what Concord changes live: `mode`, `log-level`, `ipv6`, `allow-lan`, `bind-address`,
   `lan-allowed-ips`, `lan-disallowed-ips`, `mixed-port`, `tcp-concurrent`, `find-process-mode` and, when Concord runs
   on its own, `tun`. A request that names any other setting (ports other than `mixed-port`, `interface-name`,

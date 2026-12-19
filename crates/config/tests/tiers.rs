@@ -8,6 +8,8 @@ use concord_config::{LoadOptions, Platform, Profile, load_str};
 /// A value for each T0 and T1 key that differs from its default, written as YAML under its
 /// section. Some keys need a neighbour to be read at all, and carry it in the same text.
 const SAMPLES: &[(&str, &str)] = &[
+    #[cfg(feature = "external-ui")]
+    ("external-ui", "external-ui: ui"),
     ("mixed-port", "mixed-port: 7891"),
     ("port", "port: 7892"),
     ("socks-port", "socks-port: 7893"),

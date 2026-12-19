@@ -121,6 +121,9 @@ jobs:
       - name: Run tests
         run: cargo test --workspace --locked
 
+      - name: Test external UI feature
+        run: cargo test --locked -p concord-config -p concord-controller --features external-ui
+
       - name: Test crates without their optional features
         run: |
           for crate in concord-common concord-mitm; do

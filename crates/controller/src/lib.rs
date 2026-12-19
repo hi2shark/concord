@@ -8,6 +8,8 @@ mod patch;
 mod routes;
 mod shapes;
 mod stream;
+#[cfg(feature = "external-ui")]
+mod ui;
 
 use std::convert::Infallible;
 use std::io;
@@ -105,6 +107,8 @@ async fn run(
     });
     let secret: Arc<str> = Arc::from(settings.secret.as_str());
     let cors = Arc::new(settings.cors.clone());
+    #[cfg(feature = "external-ui")]
+    let ui_dir = settings.external_ui.clone();
     let mut backoff = Duration::ZERO;
     let slots = Arc::new(Semaphore::new(MAX_SESSIONS));
     loop {
@@ -123,11 +127,26 @@ async fn run(
         };
         backoff = Duration::ZERO;
         let (routes, secret, cors) = (routes.clone(), secret.clone(), cors.clone());
+        #[cfg(feature = "external-ui")]
+        let ui_dir = ui_dir.clone();
         sessions.spawn(async move {
             let socket = Guarded::new(socket, Arc::new(slot));
             let service = service_fn(move |request| {
                 let (routes, secret, cors) = (routes.clone(), secret.clone(), cors.clone());
-                async move { Ok::<_, Infallible>(answer(&routes, &secret, &cors, request).await) }
+                #[cfg(feature = "external-ui")]
+                let ui_dir = ui_dir.clone();
+                #[cfg(feature = "external-ui")]
+                {
+                    async move {
+                        Ok::<_, Infallible>(answer(&routes, &secret, &cors, request, &ui_dir).await)
+                    }
+                }
+                #[cfg(not(feature = "external-ui"))]
+                {
+                    async move {
+                        Ok::<_, Infallible>(answer(&routes, &secret, &cors, request).await)
+                    }
+                }
             });
             let connection = http1::Builder::new()
                 .timer(TokioTimer::new())
@@ -153,12 +172,22 @@ async fn answer(
     secret: &str,
     cors: &ControllerCors,
     request: ::http::Request<hyper::body::Incoming>,
+    #[cfg(feature = "external-ui")] ui_dir: &std::path::Path,
 ) -> ::http::Response<http::Body> {
     let method = request.method().clone();
     let headers = request.headers().clone();
     if http::is_preflight(&method, &headers) {
         return http::preflight(&headers, cors);
     }
+    #[cfg(feature = "external-ui")]
+    let mut response = if !ui_dir.as_os_str().is_empty() && ui::matches(request.uri().path()) {
+        ui::serve(ui_dir, &request).await
+    } else if http::authorized(secret, &headers, request.uri()) {
+        routes.handle(request).await
+    } else {
+        http::unauthorized()
+    };
+    #[cfg(not(feature = "external-ui"))]
     let mut response = if http::authorized(secret, &headers, request.uri()) {
         routes.handle(request).await
     } else {

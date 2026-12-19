@@ -296,7 +296,7 @@ fn values_the_load_does_not_refuse_still_read_and_load() {
         "sniffer: {sniff: {TLS: [], HTTP: {override-destination: []}}}",
         "tun: {auto-redirect: [], stack: [], inet6-address: {}, loopback-address: 5}",
         "tun: {auto-redirect-input-mark: x, route-address-set: {}}",
-        "iptables: []\nexternal-ui: []\ngeodata-mode: []",
+        "iptables: []\nexternal-ui-name: []\ngeodata-mode: []",
         "dns: {some-future-key: []}\nsome-future-section: []",
     ]);
 }

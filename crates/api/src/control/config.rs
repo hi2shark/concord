@@ -30,6 +30,19 @@ struct Apply {
     keep_listener_settings: bool,
 }
 
+#[cfg(feature = "external-ui")]
+pub(super) fn external_ui_path(value: &str, home: &Path) -> PathBuf {
+    if value.is_empty() {
+        return PathBuf::new();
+    }
+    let path = Path::new(value);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        home.join(path)
+    }
+}
+
 /// A value the engine would pass over while committing the rest of the patch.
 fn patchable(params: &ConfigPatchParams) -> Result<(), ApiError> {
     if let Some(hours) = params.geo_update_interval
@@ -279,10 +292,16 @@ impl Control {
             } => {
                 self.bus.gate().set_level(general.log_level);
                 if loads {
+                    #[cfg(feature = "external-ui")]
+                    let external_ui = self.engine.home().map_or_else(PathBuf::new, |home| {
+                        external_ui_path(&general.external_ui, home.root())
+                    });
                     self.set_external_controller(ControllerSettings {
                         address: controller
                             .unwrap_or(&general.external_controller)
                             .to_owned(),
+                        #[cfg(feature = "external-ui")]
+                        external_ui,
                         secret: general.secret.clone(),
                         cors: general.external_controller_cors.clone(),
                     });

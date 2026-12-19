@@ -73,6 +73,8 @@ pub struct General {
     pub geo_auto_update: bool,
     pub geo_update_interval: u32,
     pub external_controller: String,
+    #[cfg(feature = "external-ui")]
+    pub external_ui: String,
     pub secret: String,
     pub external_controller_cors: ControllerCors,
     pub memory_watchdog: bool,
@@ -110,6 +112,8 @@ impl Default for General {
             geo_auto_update: false,
             geo_update_interval: 24,
             external_controller: String::new(),
+            #[cfg(feature = "external-ui")]
+            external_ui: String::new(),
             secret: String::new(),
             external_controller_cors: ControllerCors::default(),
             memory_watchdog: false,
@@ -206,6 +210,10 @@ impl General {
         general.geo_update_interval =
             f.loose("geo-update-interval", general.geo_update_interval)?;
         general.external_controller = f.string("external-controller")?;
+        #[cfg(feature = "external-ui")]
+        {
+            general.external_ui = f.string("external-ui")?;
+        }
         general.secret = f.string("secret")?;
         general.memory_watchdog = f.boolean("memory-watchdog")?;
         general.memory_limit = f.loose("memory-limit", 0)?;

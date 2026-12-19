@@ -13,6 +13,7 @@ doctest = false
 
 [features]
 test-support = []
+external-ui = ["concord-config/external-ui"]
 
 [dependencies]
 concord-common = { workspace = true, features = ["io"] }

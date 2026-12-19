@@ -48,6 +48,8 @@ pub struct ControlOptions {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ControllerSettings {
     pub address: String,
+    #[cfg(feature = "external-ui")]
+    pub external_ui: std::path::PathBuf,
     pub secret: String,
     pub cors: ControllerCors,
 }

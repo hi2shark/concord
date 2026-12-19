@@ -194,6 +194,11 @@ pub(crate) fn host_owns_controller(
             "external-controller",
             !std::mem::take(&mut general.external_controller).is_empty(),
         ),
+        #[cfg(feature = "external-ui")]
+        (
+            "external-ui",
+            !std::mem::take(&mut general.external_ui).is_empty(),
+        ),
         ("secret", !std::mem::take(&mut general.secret).is_empty()),
         (
             "external-controller-cors",
@@ -247,6 +252,23 @@ mod tests {
             .collect();
         assert_eq!(noted, [(Level::Info, "host_owned_key", "secret")]);
         assert!(general.secret.is_empty());
+    }
+
+    #[cfg(feature = "external-ui")]
+    #[test]
+    fn the_external_ui_a_host_owns_is_only_noted() {
+        let mut general = concord_config::general::General {
+            external_ui: "ui".into(),
+            ..Default::default()
+        };
+        let mut warnings = Vec::new();
+        host_owns_controller(&mut general, &mut warnings);
+        let noted: Vec<_> = warnings
+            .iter()
+            .map(|w| (w.level(), w.code(), w.path()))
+            .collect();
+        assert_eq!(noted, [(Level::Info, "host_owned_key", "external-ui")]);
+        assert!(general.external_ui.is_empty());
     }
 
     #[test]

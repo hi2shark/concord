@@ -137,6 +137,8 @@ pub const SECTIONS: [(&str, &Tiers); 10] = [
 ];
 
 pub const TOP_T0: &[&str] = &[
+    #[cfg(feature = "external-ui")]
+    "external-ui",
     "mixed-port",
     "port",
     "socks-port",
@@ -205,6 +207,7 @@ pub const TOP_T2: &[&str] = &[
     "external-controller-unix",
     "external-controller-tls",
     "external-controller-routing-mark",
+    #[cfg(not(feature = "external-ui"))]
     "external-ui",
     "external-ui-url",
     "external-ui-name",
@@ -391,6 +394,14 @@ pub fn general_defaults() -> Map {
         "rule-providers": null,
         "sub-rules": null,
     });
+    #[cfg(feature = "external-ui")]
+    let value = {
+        let mut value = value;
+        if let Value::Object(map) = &mut value {
+            map.insert("external-ui".into(), Value::String(String::new()));
+        }
+        value
+    };
     into_map(value)
 }
 

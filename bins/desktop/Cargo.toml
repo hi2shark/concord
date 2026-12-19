@@ -15,6 +15,7 @@ doc = false
 
 [features]
 debug = ["concord-api/debug"]
+external-ui = ["concord-controller/external-ui"]
 jemalloc = ["concord-platform/jemalloc", "dep:tikv-jemallocator"]
 
 [dependencies]
