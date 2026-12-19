@@ -582,6 +582,7 @@ fn build_inbounds(
     inbounds: &concord_config::listener::InboundDefs,
 ) -> (crate::inbounds::Inbounds, crate::inbounds::Carried) {
     let resolver: Arc<dyn concord_common::HostResolver> = dns;
+    let sockets: Arc<dyn concord_common::SocketFactory> = shared.sockets.clone();
     let proxy_tasks = shared.proxy_tasks.tasks();
     let none = crate::inbounds::Carried::default();
     let mut carried = crate::inbounds::Carried::default();
@@ -594,6 +595,7 @@ fn build_inbounds(
             clock: &shared.clock,
             tasks: &proxy_tasks,
             resolver: &resolver,
+            sockets: &sockets,
             trust,
         },
     );

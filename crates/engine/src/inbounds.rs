@@ -22,6 +22,7 @@ pub(crate) struct BuildEnv<'a> {
     pub clock: &'a Arc<concord_common::ClockOffset>,
     pub tasks: &'a concord_common::Tasks,
     pub resolver: &'a Arc<dyn concord_common::HostResolver>,
+    pub sockets: &'a Arc<dyn concord_common::SocketFactory>,
     pub trust: &'a Arc<concord_tls::TrustStore>,
 }
 
@@ -145,6 +146,17 @@ fn service(
         },
         Def::Redir => Service::Redir { udp: false },
         Def::TProxy { udp } => Service::TProxy { udp: *udp },
+        Def::NowhereEgress(_) => {
+            let keep = keep_of(id).ok_or(ListenerBuildError::NotServed("nowhere-egress"))?;
+            let mut server_env = server_env(&keep, env);
+            let service = concord_proxy::server::build_background(
+                &def.kind,
+                &mut server_env,
+                def.routing_mark,
+            )?
+            .ok_or(ListenerBuildError::NotServed("nowhere-egress"))?;
+            Service::Background(service)
+        }
         Def::Tunnel { networks, target } => Service::Tunnel {
             tcp: networks.tcp,
             udp: networks.udp,
@@ -177,17 +189,26 @@ fn protocol(
     let Some(keep) = keep_of(id) else {
         return Ok(None);
     };
-    let mut server_env = concord_proxy::server::ServerEnv {
+    let mut server_env = server_env(&keep, env);
+    Ok(concord_proxy::server::build(def, &mut server_env)?)
+}
+
+fn server_env<'a>(
+    keep: &'a concord_proxy::server::Keep,
+    env: &'a mut BuildEnv<'_>,
+) -> concord_proxy::server::ServerEnv<'a> {
+    let sockets: &Arc<dyn concord_common::SocketFactory> = env.sockets;
+    concord_proxy::server::ServerEnv {
         home: env.home,
         tasks: env.tasks,
-        keep: &keep,
+        keep,
         installed: env.installed,
         carried: env.carried,
         clock: env.clock,
         resolver: Some(env.resolver),
+        sockets: Some(sockets),
         trust: Some(env.trust),
-    };
-    Ok(concord_proxy::server::build(def, &mut server_env)?)
+    }
 }
 
 fn plain(server: &ProxyServer) -> ProxyAuth {

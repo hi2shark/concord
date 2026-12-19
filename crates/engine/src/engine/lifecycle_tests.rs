@@ -305,6 +305,118 @@ async fn engine_stop_ends_everything_engine_start_began() {
     .await;
 }
 
+fn nowhere_profile(portal: u16, egress: u16, password: &str) -> String {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let certificate = serde_json::to_string(&cert.cert.pem()).unwrap();
+    let private_key = serde_json::to_string(&cert.signing_key.serialize_pem()).unwrap();
+    format!(
+        "listeners:\n  - {{name: portal, type: nowhere, listen: 127.0.0.1, port: {portal}, \
+         password: '{password}', net: both, certificate: {certificate}, private-key: {private_key}}}\n  \
+         - {{name: egress, type: nowhere-egress, server: 127.0.0.1, server-port: {egress}, \
+         password: '{password}', net: tcp}}\nrules:\n  - MATCH,DIRECT\n"
+    )
+}
+
+async fn egress_connections() -> (SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let counted = connections.clone();
+    let held = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            counted.fetch_add(1, Ordering::SeqCst);
+            held.lock().await.push(stream);
+        }
+    });
+    (addr, connections, task)
+}
+
+async fn wait_egress_connections(connections: &AtomicUsize, expected: usize) {
+    timeout(PATIENCE, async {
+        while connections.load(Ordering::SeqCst) != expected {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "egress made {} connections, expected {expected}",
+            connections.load(Ordering::SeqCst)
+        )
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nowhere_portal_and_egress_follow_apply_start_reload_stop_and_restart() {
+    alone(
+        "nowhere_portal_and_egress_follow_apply_start_reload_stop_and_restart",
+        async {
+            let portal = port_to_bind_later();
+            let (egress, connections, peer) = egress_connections().await;
+            let home = tempfile::tempdir().unwrap();
+            let engine = bare_engine();
+            engine
+                .init_async(home.path().to_str().unwrap(), 0)
+                .await
+                .unwrap();
+            let first_password = "0123456789abcdef".repeat(2);
+            let second_password = "fedcba9876543210".repeat(2);
+            let first = nowhere_profile(portal, egress.port(), &first_password);
+            let second = nowhere_profile(portal, egress.port(), &second_password);
+            std::fs::write(home.path().join("config.yaml"), &first).unwrap();
+
+            apply(&engine).await;
+            assert!(
+                engine
+                    .state
+                    .lock()
+                    .await
+                    .as_ref()
+                    .unwrap()
+                    .inbounds
+                    .listeners
+                    .iter()
+                    .any(|listener| matches!(
+                        listener.service,
+                        concord_inbound::Service::Background(_)
+                    )),
+                "the profile did not build a Nowhere Egress background service"
+            );
+            assert!(!accepts(portal).await, "portal opened during apply");
+            assert_eq!(connections.load(Ordering::SeqCst), 0);
+
+            timeout(PATIENCE, engine.start_listeners()).await.unwrap();
+            assert!(engine.faults().is_empty(), "{:?}", engine.faults());
+            assert!(accepts(portal).await, "portal did not open on start");
+            assert!(std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, portal)).is_err());
+            wait_egress_connections(&connections, 1).await;
+
+            std::fs::write(home.path().join("config.yaml"), &first).unwrap();
+            apply(&engine).await;
+            assert!(accepts(portal).await);
+            wait_egress_connections(&connections, 1).await;
+
+            std::fs::write(home.path().join("config.yaml"), &second).unwrap();
+            apply(&engine).await;
+            assert!(accepts(portal).await, "changed portal did not reopen");
+            wait_egress_connections(&connections, 2).await;
+
+            timeout(PATIENCE, engine.stop_listeners()).await.unwrap();
+            assert!(!accepts(portal).await, "portal outlived stop");
+            assert!(std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, portal)).is_ok());
+
+            timeout(PATIENCE, engine.start_listeners()).await.unwrap();
+            assert!(accepts(portal).await, "portal did not reopen on restart");
+            wait_egress_connections(&connections, 3).await;
+            timeout(PATIENCE, engine.shutdown()).await.unwrap();
+            assert!(!accepts(portal).await);
+            peer.abort();
+        },
+    )
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_start_before_the_first_apply_opens_what_the_apply_brings() {
     alone(

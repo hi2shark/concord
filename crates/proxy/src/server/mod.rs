@@ -12,6 +12,7 @@ mod jls;
 mod mieru;
 mod mux;
 mod muxcool;
+mod nowhere;
 mod packets;
 mod quic;
 #[cfg(test)]
@@ -34,7 +35,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use concord_common::serve::{HANDSHAKE_TIMEOUT, OnUdp, Protocol, StreamService};
-use concord_common::{BoxStream, ClockOffset, HostResolver, InboundKind, Tasks};
+use concord_common::{BoxStream, ClockOffset, HostResolver, InboundKind, SocketFactory, Tasks};
 use concord_config::listener::{ListenerKind, SimpleObfsMode};
 use concord_platform::HomeDir;
 use concord_tls::TrustStore;
@@ -78,6 +79,7 @@ pub struct ServerEnv<'a> {
     pub clock: &'a Arc<ClockOffset>,
     pub resolver: Option<&'a Arc<dyn HostResolver>>,
     pub trust: Option<&'a Arc<TrustStore>>,
+    pub sockets: Option<&'a Arc<dyn SocketFactory>>,
 }
 
 impl ServerEnv<'_> {
@@ -157,6 +159,11 @@ impl Carried {
     fn of(&mut self, keep: &Keep) -> Arc<Kept> {
         self.slot(keep).kept.clone()
     }
+
+    #[cfg(test)]
+    pub(in crate::server) fn self_signed(&self, keep: &Keep) -> Option<&certs::SelfSigned> {
+        self.0.get(keep).map(|slot| &slot.kept.self_signed)
+    }
 }
 
 /// The server for a listener this crate serves, `None` for one it does not.
@@ -164,6 +171,9 @@ pub fn build(
     kind: &ListenerKind,
     env: &mut ServerEnv<'_>,
 ) -> Result<Option<Protocol>, ServerError> {
+    if let Some(protocol) = nowhere::build(kind, env)? {
+        return Ok(Some(protocol));
+    }
     let (kind, stream) = match kind {
         ListenerKind::Trojan(server) => {
             let front = Front::build(&server.security, &server.carriers, env)?;
@@ -263,6 +273,14 @@ pub fn build(
         stream: Some(stream),
         udp: None,
     }))
+}
+
+pub fn build_background(
+    kind: &ListenerKind,
+    env: &mut ServerEnv<'_>,
+    routing_mark: u32,
+) -> Result<Option<concord_common::serve::BackgroundServiceHandle>, ServerError> {
+    nowhere::build_background(kind, env, routing_mark)
 }
 
 fn quic_protocol<S: quic::QuicServer>(kind: InboundKind, service: S) -> Protocol {

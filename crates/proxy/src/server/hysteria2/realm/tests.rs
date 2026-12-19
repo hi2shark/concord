@@ -310,6 +310,7 @@ fn make_realm_config(realm_addr: SocketAddr, stun_addr: SocketAddr) -> Arc<Realm
         clock: &clock,
         trust: None,
         resolver: None,
+        sockets: None,
     };
     let cfg = Hysteria2ServerRealm {
         realm: Hysteria2Realm {

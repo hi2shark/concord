@@ -39,6 +39,11 @@ impl SelfSigned {
         *made = Some(pair.clone());
         Ok(pair)
     }
+
+    #[cfg(test)]
+    pub(super) fn test_pair(&self) -> Result<(String, String), ServerError> {
+        self.pair()
+    }
 }
 
 enum Validity {
@@ -425,6 +430,7 @@ mod tests {
                 clock: &Arc::new(ClockOffset::default()),
                 resolver: None,
                 trust: None,
+                sockets: None,
             };
             match made {
                 Some(self_signed) => load_quic(certificate, key, self_signed, &env),
@@ -585,6 +591,7 @@ mod tests {
             clock: &Arc::new(ClockOffset::default()),
             resolver: None,
             trust: None,
+            sockets: None,
         };
 
         let loaded_inline = load_ech(pem1, &env).unwrap();

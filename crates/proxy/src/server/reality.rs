@@ -205,6 +205,7 @@ mod tests {
             clock: &Arc::new(ClockOffset::default()),
             resolver: None,
             trust: None,
+            sockets: None,
         };
         let kind = vless(def(dest.local_addr().unwrap().to_string()));
         let service = build(&kind, &mut env).unwrap().unwrap().stream.unwrap();
@@ -264,6 +265,7 @@ mod tests {
             clock: &Arc::new(ClockOffset::default()),
             resolver: None,
             trust: None,
+            sockets: None,
         };
         let kind = vless(def("a.test:443".into()));
         let first = build(&kind, &mut env).unwrap();

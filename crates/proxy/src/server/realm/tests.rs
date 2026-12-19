@@ -53,6 +53,7 @@ async fn start_realm(
         clock: &clock,
         resolver: None,
         trust: None,
+        sockets: None,
     };
     let mut kept = Kept::default();
     let realm = Realm::new(&cfg, &mut kept, &env).unwrap();
@@ -965,6 +966,7 @@ async fn kept_carries_state_when_unchanged_and_rebuilds_on_change() {
         clock: &clock,
         resolver: None,
         trust: None,
+        sockets: None,
     };
     let mut kept = Kept::default();
     let cfg = base_cfg("tok-1");
@@ -1084,6 +1086,7 @@ async fn only_an_installed_realm_config_hands_its_sessions_on() {
                 clock: &clock,
                 resolver: None,
                 trust: None,
+                sockets: None,
             },
         );
         (next, service)

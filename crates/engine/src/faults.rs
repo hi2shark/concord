@@ -43,6 +43,9 @@ impl ServiceFault {
             ListenerId::Global(ListenerKind::Socks) => Service::Socks,
             ListenerId::Global(ListenerKind::Redir) => Service::Redir,
             ListenerId::Global(ListenerKind::TProxy) => Service::TProxy,
+            ListenerId::Global(ListenerKind::Nowhere | ListenerKind::NowhereEgress) => {
+                unreachable!("profile-only listener has no global port")
+            }
             ListenerId::Named(name) => Service::Listener(name.clone()),
             ListenerId::Default(key) => Service::Listener(Arc::from(*key)),
             ListenerId::Tunnel(_) => Service::Listener(Arc::from("")),

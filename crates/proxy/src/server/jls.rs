@@ -243,6 +243,7 @@ mod tests {
             clock: &Arc::default(),
             resolver: None,
             trust: None,
+            sockets: None,
         };
         let security = UserSecurity::Jls(def("a.test:443".into()));
         let first = AuthFront::new(&security, &mut env).unwrap();

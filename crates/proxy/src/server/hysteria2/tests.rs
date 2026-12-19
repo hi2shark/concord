@@ -44,6 +44,7 @@ fn try_server(cfg: &Hysteria2Server, home: &Arc<HomeDir>) -> Result<Hysteria2, S
         clock: &clock,
         resolver: None,
         trust: None,
+        sockets: None,
     };
     Hysteria2::new(cfg, tls_setup(), &env)
 }

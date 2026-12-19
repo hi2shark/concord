@@ -33,6 +33,7 @@ fn built(def: &ListenerKind, carried: &mut Carried) -> Protocol {
         clock: &Arc::default(),
         resolver: None,
         trust: None,
+        sockets: None,
     };
     build(def, &mut env).unwrap().unwrap()
 }

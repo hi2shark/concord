@@ -36,6 +36,7 @@ const NAMES: &[&str] = &[
     "wireguard-go",
     "mieru",
     "EasyTier",
+    "Nowhere",
     "shadowsocks-rust",
     "naiveproxy",
     "cronet-go",

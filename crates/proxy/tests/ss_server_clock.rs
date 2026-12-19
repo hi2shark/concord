@@ -71,6 +71,7 @@ fn server(offset: Duration) -> Protocol {
         clock: &clock,
         resolver: None,
         trust: None,
+        sockets: None,
     };
     build(&def, &mut env).unwrap().unwrap()
 }
