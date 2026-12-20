@@ -1945,6 +1945,10 @@ fn path_validation_and_migration_protect_app_limited_and_records() {
     server_transport2
         .max_idle_timeout(None)
         .mtu_discovery_config(None)
+        // Migration emits two PATH_CHALLENGE packets after old_path_pkt, and the
+        // optimistic-ACK filter can skip one more PN. Keep that bounded gap below
+        // the loss threshold while the old-path ACK is deliberately delayed.
+        .packet_threshold(4)
         .congestion_controller_factory(Arc::new(ObservingFactory {
             inner: BbrProfile::Standard.hysteria2_factory(40 * 1200),
             obs: server_obs2.clone(),
@@ -2005,6 +2009,8 @@ fn path_validation_and_migration_protect_app_limited_and_records() {
 
     // Deliver the delayed old_addr packet to client now, and return its ACK from validated new_addr.
     let records_before_mig = lock(&server_obs2).ack_records.len();
+    let acks_before_old = h2.server.conn().stats().frame_rx.acks;
+    let lost_before_old = h2.server.conn().stats().path.lost_packets;
     let cli_t2 = h2.now + Duration::from_millis(1);
     h2.client.inbound.push_back((cli_t2, old_path_pkt));
     h2.client.ingest(cli_t2, h2.server.addr);
@@ -2016,6 +2022,15 @@ fn path_validation_and_migration_protect_app_limited_and_records() {
         h2.server.inbound.push_back((h2.now, ack));
     }
     h2.server.ingest(h2.now, new_addr);
+    let stats = h2.server.conn().stats();
+    assert!(
+        stats.frame_rx.acks > acks_before_old,
+        "server must receive the delayed ACK for old_path_pkt"
+    );
+    assert_eq!(
+        stats.path.lost_packets, lost_before_old,
+        "old_path_pkt must remain in flight until its delayed ACK"
+    );
     let obs = lock(&server_obs2);
     let mig_entries = &obs.ack_records[records_before_mig..];
     assert!(
