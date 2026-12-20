@@ -17,6 +17,7 @@ doc = false
 debug = ["concord-api/debug"]
 external-ui = ["concord-controller/external-ui"]
 jemalloc = ["concord-platform/jemalloc", "dep:tikv-jemallocator"]
+logfmt = []
 
 [dependencies]
 concord-api = { workspace = true }

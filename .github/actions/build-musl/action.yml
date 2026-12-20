@@ -118,7 +118,7 @@ runs:
             test -n "$libclang"
             export LIBCLANG_PATH="$(dirname "$libclang")"
             cd /workspace
-            cargo build --release --locked --target "$TARGET" -p concord-desktop --features jemalloc,external-ui
+            cargo build --release --locked --target "$TARGET" -p concord-desktop --features jemalloc,external-ui,logfmt
             bin="/target/$TARGET/release/concord"
             test -x "$bin"
             readelf -h "$bin"

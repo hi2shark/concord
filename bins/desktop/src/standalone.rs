@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::ExitCode;
 use std::sync::Arc;
+#[cfg(feature = "logfmt")]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use concord_api::{Control, ControlService, Delivery, EventStream};
 use concord_proto::ApiError;
@@ -125,12 +127,12 @@ pub async fn run(control: Arc<Control>, options: Options) -> ExitCode {
     let code = match started {
         None => ExitCode::SUCCESS,
         Some(Ok(home)) => {
-            eprintln!("[INFO] started");
+            write_log(LogLevel::Info, "started");
             serve(&control, &options, &home, terminated, hangup).await;
             ExitCode::SUCCESS
         }
         Some(Err(message)) => {
-            eprintln!("[ERROR] {message}");
+            write_log(LogLevel::Error, &message);
             ExitCode::FAILURE
         }
     };
@@ -186,7 +188,10 @@ async fn load(control: &Control, options: &Options, home: &Path) -> Result<(), S
         .await
         .map_err(|err| format!("{}: {err}", source.display()))?;
     for warning in applied.warnings {
-        eprintln!("[WARNING] {}: {}", warning.path, warning.message);
+        write_log(
+            LogLevel::Warning,
+            &format!("{}: {}", warning.path, warning.message),
+        );
     }
     Ok(())
 }
@@ -208,8 +213,8 @@ async fn serve(
             reloaded = load(control, options, home) => reloaded,
         };
         match reloaded {
-            Ok(()) => eprintln!("[INFO] reloaded the config"),
-            Err(message) => eprintln!("[ERROR] reload: {message}"),
+            Ok(()) => write_log(LogLevel::Info, "reloaded the config"),
+            Err(message) => write_log(LogLevel::Error, &format!("reload: {message}")),
         }
     }
 }
@@ -228,7 +233,7 @@ async fn watch_logs(control: &Control) -> Result<EventStream<LogEntry>, ApiError
 async fn print_logs(control: Arc<Control>, mut events: EventStream<LogEntry>) {
     while let Some(delivery) = events.next().await {
         match delivery {
-            Delivery::Event { data, .. } => eprintln!("[{}] {}", label(data.level), data.text),
+            Delivery::Event { data, .. } => write_log(data.level, &data.text),
             Delivery::Resync => match watch_logs(&control).await {
                 Ok(fresh) => events = fresh,
                 Err(_) => return,
@@ -237,6 +242,7 @@ async fn print_logs(control: Arc<Control>, mut events: EventStream<LogEntry>) {
     }
 }
 
+#[cfg(not(feature = "logfmt"))]
 fn label(level: LogLevel) -> &'static str {
     match level {
         LogLevel::Debug => "DEBUG",
@@ -244,6 +250,75 @@ fn label(level: LogLevel) -> &'static str {
         LogLevel::Warning => "WARNING",
         LogLevel::Error | LogLevel::Silent => "ERROR",
     }
+}
+
+fn write_log(level: LogLevel, text: &str) {
+    #[cfg(not(feature = "logfmt"))]
+    eprintln!("[{}] {text}", label(level));
+    #[cfg(feature = "logfmt")]
+    eprintln!("{}", format_log(level, text, SystemTime::now()));
+}
+
+#[cfg(feature = "logfmt")]
+fn format_log(level: LogLevel, text: &str, time: SystemTime) -> String {
+    let mut line = format!(
+        "time=\"{}\" level={} msg=\"",
+        format_utc(time),
+        level_name(level)
+    );
+    for ch in text.chars() {
+        match ch {
+            '\\' => line.push_str("\\\\"),
+            '"' => line.push_str("\\\""),
+            '\n' => line.push_str("\\n"),
+            '\r' => line.push_str("\\r"),
+            '\t' => line.push_str("\\t"),
+            ch if ch < '\x20' || ch == '\x7f' => {
+                line.push_str(&format!("\\u00{:02x}", ch as u32));
+            }
+            ch => line.push(ch),
+        }
+    }
+    line.push('"');
+    line
+}
+
+#[cfg(feature = "logfmt")]
+fn level_name(level: LogLevel) -> &'static str {
+    match level {
+        LogLevel::Debug => "debug",
+        LogLevel::Info => "info",
+        LogLevel::Warning => "warning",
+        LogLevel::Error | LogLevel::Silent => "error",
+    }
+}
+
+#[cfg(feature = "logfmt")]
+fn format_utc(time: SystemTime) -> String {
+    let seconds = time
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let days = (seconds / 86_400) as i64;
+    let day_seconds = seconds % 86_400;
+    // Howard Hinnant's civil_from_days, for days since 1970-01-01.
+    let shifted_days = days + 719_468;
+    let era = shifted_days / 146_097;
+    let day_of_era = shifted_days - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    let year = year + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        day_seconds / 3_600,
+        day_seconds / 60 % 60,
+        day_seconds % 60,
+    )
 }
 
 #[cfg(unix)]
@@ -507,5 +582,61 @@ mod tests {
         assert_eq!(parse_args(&["-c", "a.yaml", "-h"]), Ok(Command::Help));
         assert!(parse_args(&["-x"]).is_err());
         assert!(parse_args(&["-d", "home", "-c"]).is_err());
+    }
+}
+
+#[cfg(all(test, feature = "logfmt"))]
+mod logfmt_tests {
+    use super::*;
+
+    #[test]
+    fn utc_timestamps_cover_epoch_leap_day_and_calendar_boundaries() {
+        assert_eq!(format_utc(UNIX_EPOCH), "1970-01-01T00:00:00Z");
+        assert_eq!(
+            format_utc(UNIX_EPOCH + std::time::Duration::from_secs(1_709_251_199)),
+            "2024-02-29T23:59:59Z"
+        );
+        assert_eq!(
+            format_utc(UNIX_EPOCH + std::time::Duration::from_secs(1_740_787_200)),
+            "2025-03-01T00:00:00Z"
+        );
+        assert_eq!(
+            format_utc(UNIX_EPOCH + std::time::Duration::from_secs(1_797_757_661)),
+            "2026-12-20T09:07:41Z"
+        );
+        assert_eq!(
+            format_utc(UNIX_EPOCH - std::time::Duration::from_secs(1)),
+            "1970-01-01T00:00:00Z"
+        );
+    }
+
+    #[test]
+    fn messages_escape_quotes_backslashes_line_breaks_and_ascii_controls() {
+        assert_eq!(
+            format_log(LogLevel::Info, "\\\"\n\r\t\x07\x7f", UNIX_EPOCH),
+            r#"time="1970-01-01T00:00:00Z" level=info msg="\\\"\n\r\t\u0007\u007f""#
+        );
+    }
+
+    #[test]
+    fn every_level_emits_one_mihomo_compatible_line() {
+        for (level, name) in [
+            (LogLevel::Debug, "debug"),
+            (LogLevel::Info, "info"),
+            (LogLevel::Warning, "warning"),
+            (LogLevel::Error, "error"),
+            (LogLevel::Silent, "error"),
+        ] {
+            let line = format_log(level, "first\nsecond\r\t\"quoted\"\\\x07\x7f", UNIX_EPOCH);
+            assert_eq!(
+                line,
+                format!(
+                    "time=\"1970-01-01T00:00:00Z\" level={name} \
+                     msg=\"first\\nsecond\\r\\t\\\"quoted\\\"\\\\\\u0007\\u007f\""
+                )
+            );
+            assert!(!line.contains('\n'));
+            assert!(!line.contains('\r'));
+        }
     }
 }

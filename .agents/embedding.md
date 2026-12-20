@@ -107,6 +107,9 @@ The Cargo feature `external-ui` is off by default. FlClash and other embedded ho
 to strip `/ui` static serving completely at compile time. Even with the feature compiled in, an embedded session using
 `profile_controller: false` ignores the profile's `external-ui` and reports `host_owned_key` at `info`.
 
+The Cargo feature `logfmt` is also off by default. FlClash and other embedded host builds omit `--features logfmt`;
+embedded sessions receive logs over RPC `log.watch` regardless.
+
 A dashboard may change what the host keeps: a group's pick (`PUT /proxies/:name`, `DELETE` to clear a fixed pick)
 and the general settings `PATCH /configs` reaches (`mode`, `log-level`, `ipv6`, `allow-lan`, `bind-address`,
 `lan-allowed-ips`, `lan-disallowed-ips`, `mixed-port`, `tcp-concurrent`, `find-process-mode`). It may not replace the profile (`PUT /configs` answers 405) or touch `tun`.

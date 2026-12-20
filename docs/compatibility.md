@@ -282,6 +282,8 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   mode; otherwise it answers 501, including in embedded mode. `external-ui-url` and `external-ui-name` are not
   implemented (no automatic download).
   Each static file is capped at 32 MiB; a request for a larger file answers 413.
+- Standalone `concord run` writes stderr logs as `[LEVEL] ...` by default. The opt-in Cargo feature `logfmt` switches
+  them to mihomo-compatible logfmt (`time="..." level=... msg="..."`); static Linux musl builds enable it for OpenClash.
 - `PATCH /configs` changes what Concord changes live: `mode`, `log-level`, `ipv6`, `allow-lan`, `bind-address`,
   `lan-allowed-ips`, `lan-disallowed-ips`, `mixed-port`, `tcp-concurrent`, `find-process-mode` and, when Concord runs
   on its own, `tun`. A request that names any other setting (ports other than `mixed-port`, `interface-name`,
