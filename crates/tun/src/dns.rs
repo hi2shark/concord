@@ -62,7 +62,7 @@ impl DnsMatcher {
         self.rules.is_empty()
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(linux_host, test))]
     pub(crate) fn listed(&self) -> &[SocketAddr] {
         self.rules.get(..self.listed).unwrap_or_default()
     }

@@ -8,7 +8,7 @@ use concord_platform::NativePlatform;
 async fn local_rule_compilation_keeps_the_source_and_writes_a_readable_mrs() {
     let engine = Engine::new(EngineConfig {
         sink: Arc::new(NullSink),
-        android: false,
+        host: concord_engine::HostProfile::native(),
         platform: Arc::new(NativePlatform::new()),
     });
     let home = tempfile::tempdir().unwrap();

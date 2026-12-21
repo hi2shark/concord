@@ -1,45 +1,146 @@
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use concord_common::sync::lock;
-use concord_common::{Change, CoreOptions, FindProcessMode, LogLevel, Origin, TunnelMode};
+use concord_common::{Change, CoreOptions, Origin};
 use concord_config::general::General;
-use concord_config::net::IpCidr;
 
 use super::{Engine, Outcome};
 use crate::LifeTicket;
+use crate::accepted::{GeneralPatch, TunPatch};
 use crate::apply::Applied;
 use crate::error::Failure;
 
-pub struct TunPatch {
-    pub enable: bool,
-    pub device: Option<String>,
-    pub auto_route: Option<bool>,
-}
-
 #[derive(Default)]
 pub struct UpdateRequest {
-    pub tun: Option<TunPatch>,
-    pub allow_lan: Option<bool>,
-    pub bind_address: Option<String>,
-    pub lan_allowed_ips: Option<Vec<IpCidr>>,
-    pub lan_disallowed_ips: Option<Vec<IpCidr>>,
-    pub mixed_port: Option<u16>,
-    pub find_process_mode: Option<FindProcessMode>,
-    pub mode: Option<TunnelMode>,
-    pub log_level: Option<LogLevel>,
-    pub ipv6: Option<bool>,
-    pub tcp_concurrent: Option<bool>,
-    pub unified_delay: Option<bool>,
-    pub authentication: Option<Vec<String>>,
+    pub general: GeneralPatch,
     /// `user:pass`; empty clears it.
     pub host_credential: Option<String>,
-    pub geo_auto_update: Option<bool>,
-    pub geo_update_interval: Option<i64>,
-    pub geox_url: BTreeMap<String, String>,
     pub options: Option<CoreOptions>,
+    /// Where a host's controller listens; only saved here, the controller is the host's.
+    pub controller: crate::accepted::ControllerPatch,
+}
+
+impl From<GeneralPatch> for UpdateRequest {
+    fn from(general: GeneralPatch) -> Self {
+        UpdateRequest {
+            general,
+            ..UpdateRequest::default()
+        }
+    }
+}
+
+/// Sets what `patch` changes of a config's general settings and TUN, as a patch and a replay
+/// of patches both do. The `geox-url` links are the resources' to set.
+pub(crate) fn assign(
+    general: &mut General,
+    tun: &mut concord_config::tun::TunConfig,
+    patch: &GeneralPatch,
+) {
+    let GeneralPatch {
+        tun: tun_patch,
+        allow_lan,
+        bind_address,
+        lan_allowed_ips,
+        lan_disallowed_ips,
+        mixed_port,
+        find_process_mode,
+        mode,
+        log_level,
+        ipv6,
+        tcp_concurrent,
+        unified_delay,
+        authentication,
+        geo_auto_update,
+        geo_update_interval,
+        geox_url: _,
+    } = patch;
+    if let Some(TunPatch {
+        enable,
+        device,
+        auto_route,
+    }) = tun_patch
+    {
+        tun.enable = *enable;
+        if let Some(auto_route) = auto_route {
+            tun.auto_route = *auto_route;
+        }
+        if let Some(device) = device {
+            tun.device.clone_from(device);
+        }
+    }
+    let set = |value: &Option<bool>, into: &mut bool| {
+        if let Some(value) = value {
+            *into = *value;
+        }
+    };
+    set(allow_lan, &mut general.allow_lan);
+    set(ipv6, &mut general.ipv6);
+    set(tcp_concurrent, &mut general.tcp_concurrent);
+    set(unified_delay, &mut general.unified_delay);
+    set(geo_auto_update, &mut general.geo_auto_update);
+    if let Some(bind) = bind_address {
+        general.bind_address.clone_from(bind);
+    }
+    if let Some(allowed) = lan_allowed_ips {
+        general.lan_allowed_ips.clone_from(allowed);
+    }
+    if let Some(disallowed) = lan_disallowed_ips {
+        general.lan_disallowed_ips.clone_from(disallowed);
+    }
+    if let Some(port) = mixed_port {
+        general.mixed_port = *port;
+    }
+    if let Some(mode) = find_process_mode {
+        general.find_process_mode = *mode;
+    }
+    if let Some(mode) = mode {
+        general.mode = *mode;
+    }
+    if let Some(level) = log_level {
+        general.log_level = *level;
+    }
+    if let Some(lines) = authentication {
+        general.authentication = lines
+            .iter()
+            .filter_map(|line| line.split_once(':'))
+            .map(|(user, pass)| concord_config::general::Credential {
+                user: user.to_string(),
+                pass: pass.to_string(),
+            })
+            .collect();
+    }
+    if let Some(hours) = geo_update_interval.and_then(|hours| u32::try_from(hours).ok()) {
+        general.geo_update_interval = hours;
+    }
+}
+
+/// `current` with what `options` sets: an empty test URL or a zero timeout, and an absent
+/// watchdog value, keep what `current` has.
+pub(crate) fn merge_onto(mut current: CoreOptions, options: &CoreOptions) -> CoreOptions {
+    if options.test_url.is_some() {
+        current.test_url.clone_from(&options.test_url);
+    }
+    if options.delay_test_timeout != 0 {
+        current.delay_test_timeout = options.delay_test_timeout;
+    }
+    current.skip_cert_verify = options.skip_cert_verify;
+    current.mitm_capture = options.mitm_capture;
+    current.mitm_trusted_ca.clone_from(&options.mitm_trusted_ca);
+    if options.memory_watchdog.is_some() {
+        current.memory_watchdog = options.memory_watchdog;
+    }
+    if options.memory_limit.is_some() {
+        current.memory_limit = options.memory_limit;
+    }
+    if options.memory_safety_margin.is_some() {
+        current.memory_safety_margin = options.memory_safety_margin;
+    }
+    if options.memory_report_only.is_some() {
+        current.memory_report_only = options.memory_report_only;
+    }
+    current
 }
 
 impl Engine {
@@ -94,42 +195,11 @@ impl Engine {
             self.selected_file.close().await;
         }
         // Before the first init this engine has no TUN, and later ones remove their own rules.
-        #[cfg(target_os = "linux")]
         if !self.initialized.load(Ordering::SeqCst) {
             concord_tun::remove_stale_redirect().await;
         }
         self.commit_init_home(home, sdk);
         Ok(())
-    }
-
-    /// Stops the next setup after its peer ports are checked, still holding the config guard.
-    /// The receiver resolves once it is there, and the sender lets it go on.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn pause_next_setup(
-        &self,
-    ) -> (
-        tokio::sync::oneshot::Receiver<()>,
-        tokio::sync::oneshot::Sender<()>,
-    ) {
-        let (entered_tx, entered) = tokio::sync::oneshot::channel();
-        let (resume, resume_rx) = tokio::sync::oneshot::channel();
-        *lock(&self.pause_after_setup_read_before_prepare) = Some((entered_tx, resume_rx));
-        (entered, resume)
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub async fn peer_ports_in_force(&self) -> Option<concord_common::mesh::InboundPorts> {
-        let state = self.state.lock().await;
-        state.as_ref().map(|applied| applied.peer_ports.clone())
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub(super) async fn pause_after_setup_read(&self) {
-        let hook = lock(&self.pause_after_setup_read_before_prepare).take();
-        if let Some((entered_tx, resume_rx)) = hook {
-            let _ = entered_tx.send(());
-            let _ = resume_rx.await;
-        }
     }
 
     pub fn set_cli_watchdog_options(&self, options: &concord_common::CoreOptions) {
@@ -147,29 +217,7 @@ impl Engine {
         &self,
         options: &concord_common::CoreOptions,
     ) -> concord_common::CoreOptions {
-        let mut current = (**self.shared.options.current.load()).clone();
-        if options.test_url.is_some() {
-            current.test_url.clone_from(&options.test_url);
-        }
-        if options.delay_test_timeout != 0 {
-            current.delay_test_timeout = options.delay_test_timeout;
-        }
-        current.skip_cert_verify = options.skip_cert_verify;
-        current.mitm_capture = options.mitm_capture;
-        current.mitm_trusted_ca.clone_from(&options.mitm_trusted_ca);
-        if options.memory_watchdog.is_some() {
-            current.memory_watchdog = options.memory_watchdog;
-        }
-        if options.memory_limit.is_some() {
-            current.memory_limit = options.memory_limit;
-        }
-        if options.memory_safety_margin.is_some() {
-            current.memory_safety_margin = options.memory_safety_margin;
-        }
-        if options.memory_report_only.is_some() {
-            current.memory_report_only = options.memory_report_only;
-        }
-        current
+        merge_onto((**self.shared.options.current.load()).clone(), options)
     }
 
     /// Installs what an apply does not publish with its MITM section.
@@ -217,7 +265,7 @@ impl Engine {
         self.update_as(Origin::Host, request).await.map(|_| ())
     }
 
-    pub async fn update_as(
+    pub(crate) async fn update_as(
         self: &Arc<Self>,
         origin: Origin,
         request: UpdateRequest,
@@ -239,104 +287,131 @@ impl Engine {
         if state.is_none() {
             return Err(Failure::core("config is not applied"));
         }
+        let mut request = request;
+        request.general.geox_url = crate::resources::GeoUrls::changes(&request.general.geox_url);
         let engine = Arc::clone(self);
         self.hand_over(async move {
-            Ok(engine
+            engine
                 .commit_update(state, origin, request, on_committed)
-                .await)
+                .await
         })
         .await
+    }
+
+    /// Checks the patched config against the ports peers may reach, then saves what `request`
+    /// changes of the target the config in force was accepted as, in that target's home: a
+    /// patch that is refused or could not be saved changes nothing. Answers the controller
+    /// the target leaves in force.
+    async fn save_update(
+        &self,
+        applied: &Applied,
+        (general, patch): (&concord_config::general::General, &GeneralPatch),
+        request: &UpdateRequest,
+    ) -> Result<Option<crate::accepted::SavedController>, Failure> {
+        let withheld = super::setup::withheld(applied.recipe.as_deref());
+        if withheld && patch.tun_on() {
+            return Err(Failure::HostEffectsOff);
+        }
+        let mut accepted = self.accepted.lock().await;
+        let next = accepted.as_ref().map(|target| {
+            let mut header = target.header.clone();
+            let settings = &mut header.settings;
+            settings.general = patch.clone();
+            if let Some(options) = &request.options {
+                settings.options = CoreOptions {
+                    mitm_trusted_ca: None,
+                    ..merge_onto(settings.options.clone(), options)
+                };
+            }
+            request.controller.fold(&mut settings.controller);
+            header
+        });
+        let listens = next
+            .as_ref()
+            .and_then(|header| header.settings.controller.listens());
+        if withheld && listens.is_some() {
+            return Err(Failure::HostEffectsOff);
+        }
+        let controller = match next.as_ref().filter(|_| request.controller.touches()) {
+            Some(_) => listens.map_or("", |(address, _)| address),
+            None => &general.external_controller,
+        };
+        super::peer_ports::refuse_own_ports(applied, general, controller)?;
+        let (Some(target), Some(header)) = (accepted.as_mut(), next) else {
+            return Ok(None);
+        };
+        target.commit(header).await?;
+        Ok(Some(target.header.settings.controller.clone()))
     }
 
     async fn commit_update(
         &self,
         mut state: tokio::sync::OwnedMutexGuard<Option<Applied>>,
         origin: Origin,
-        mut request: UpdateRequest,
+        request: UpdateRequest,
         on_committed: Option<super::OnCommitted>,
-    ) -> u64 {
+    ) -> Result<u64, Failure> {
         let applied = state.as_mut().expect("checked before the hand-over");
+        let (mut general, mut tun) = (applied.general.clone(), applied.tun.clone());
+        assign(&mut general, &mut tun, &request.general);
+        let mut patch = applied.patch.clone();
+        patch.merge(&request.general);
+        let saved = self.save_update(applied, (&general, &patch), &request);
+        let saved_controller = match saved.await {
+            Ok(saved) => saved,
+            Err(Failure::HostEffectsOff) => return Err(Failure::HostEffectsOff),
+            Err(failure) => {
+                if let Some(on_committed) = on_committed {
+                    on_committed(Outcome::Failed(&failure));
+                }
+                return Err(failure);
+            }
+        };
+        if let Some(saved) = saved_controller.filter(|_| request.controller.touches()) {
+            saved.listen_in(&mut general);
+        }
         let before = self.settings(applied);
-        let general = &mut applied.general;
-        if let Some(port) = request.mixed_port {
-            general.mixed_port = port;
-        }
-        crate::lan::apply(general, &mut request);
+        let (mode, ipv6) = (applied.general.mode, applied.general.ipv6);
+        let tun_on = request.general.tun.as_ref().is_some_and(|tun| tun.enable);
+        (applied.general, applied.tun, applied.patch) = (general, tun, patch);
+        let general = &applied.general;
         let mut live = self.shared.tunnel.live();
-        if let Some(mode) = request.find_process_mode {
-            general.find_process_mode = mode;
-            live.find_process_mode = mode;
+        if request.general.find_process_mode.is_some() {
+            live.find_process_mode = general.find_process_mode;
         }
-        if let Some(enabled) = request.tcp_concurrent {
-            general.tcp_concurrent = enabled;
+        if request.general.mode.is_some() {
+            live.mode = general.mode;
         }
-        if let Some(enabled) = request.unified_delay {
-            general.unified_delay = enabled;
+        self.shared.tunnel.set_live(live);
+        if request.general.unified_delay.is_some() {
             self.shared
                 .options
                 .unified_delay
-                .store(enabled, Ordering::Relaxed);
+                .store(general.unified_delay, Ordering::Relaxed);
         }
-        let (mut moved, mut reset) = (false, false);
-        if let Some(mode) = request.mode {
-            moved = general.mode != mode;
-            general.mode = mode;
-            live.mode = mode;
-        }
-        if let Some(level) = request.log_level {
-            general.log_level = level;
-        }
-        if let Some(enabled) = request.ipv6 {
-            reset = general.ipv6 != enabled;
-            general.ipv6 = enabled;
-        }
-        self.shared.tunnel.set_live(live);
+        let (moved, reset) = (general.mode != mode, general.ipv6 != ipv6);
         if let Some(runtime) = self.runtime() {
             runtime.dns.set_ipv6(general.ipv6);
             runtime
                 .outbounds
                 .set_dial_flags(general.tcp_concurrent, general.ipv6);
         }
-        let tun_on = request.tun.as_ref().is_some_and(|tun| tun.enable);
-        if let Some(patch) = request.tun {
-            applied.tun.enable = patch.enable;
-            if let Some(auto_route) = patch.auto_route {
-                applied.tun.auto_route = auto_route;
-            }
-            if let Some(device) = patch.device {
-                applied.tun.device = device;
-            }
+        if let Some(line) = request.host_credential {
+            self.set_host_credential(&line);
         }
-        self.patch_credentials(
-            &mut applied.general,
-            request.authentication,
-            request.host_credential,
-        );
         match &request.options {
             Some(options) => self.patch_options(options, applied),
             None => self.sync_watchdog(applied),
         }
         self.reconcile_listeners(applied).await;
+        // The fault is the service's to report; what was asked for stays saved.
         if tun_on && self.tun_fault().is_some() {
             applied.tun.enable = false;
         }
-        let general = &mut applied.general;
-        let mut urls = (**self.shared.geo.urls.load()).clone();
-        for (kind, link) in request.geox_url {
-            if !urls.set(&kind, link) {
-                tracing::warn!("geox-url: unknown geo resource {kind:?}");
-            }
-        }
+        let general = &applied.general;
+        let urls = (**self.shared.geo.urls.load()).clone();
+        let urls = urls.with(&request.general.geox_url);
         self.shared.geo.urls.store(Arc::new(urls));
-        if let Some(enabled) = request.geo_auto_update {
-            general.geo_auto_update = enabled;
-        }
-        if let Some(hours) = request
-            .geo_update_interval
-            .and_then(|hours| u32::try_from(hours).ok())
-        {
-            general.geo_update_interval = hours;
-        }
         self.shared.geo.sync_auto(
             general.geo_auto_update,
             general.geo_update_interval,
@@ -348,45 +423,56 @@ impl Engine {
             self.route.moved();
         }
         let changed = before != self.settings(applied);
+        // The controller takes what the patch left in force before the patch is announced.
+        if let Some(on_committed) = on_committed {
+            on_committed(Outcome::Installed {
+                general: &applied.general,
+                external_ui: applied.external_ui.as_ref(),
+            });
+        }
         let mut seq = self.intent.lock().await;
         if changed {
             // `publish_change` gives the change the next `seq`.
             let general = Box::new(self.general_view(applied, *seq + 1));
             self.publish_change(&mut seq, origin, Change::General(general));
         }
-        if let Some(on_committed) = on_committed {
-            on_committed(Outcome::Installed {
-                general: &applied.general,
-                controller: None,
-            });
-        }
-        *seq
-    }
-
-    fn patch_credentials(
-        &self,
-        general: &mut General,
-        authentication: Option<Vec<String>>,
-        host_credential: Option<String>,
-    ) {
-        if let Some(lines) = authentication {
-            general.authentication = lines
-                .iter()
-                .filter_map(|line| line.split_once(':'))
-                .map(|(user, pass)| concord_config::general::Credential {
-                    user: user.to_string(),
-                    pass: pass.to_string(),
-                })
-                .collect();
-        }
-        if let Some(line) = host_credential {
-            self.set_host_credential(&line);
-        }
+        Ok(*seq)
     }
 
     /// Takes effect on the listeners at the next reconcile, which every apply and patch runs.
     pub fn set_host_credential(&self, line: &str) {
         *lock(&self.host_credential) = concord_inbound::parse_credential(line);
+    }
+}
+
+/// What an apply's commit saves and what its config is accepted as.
+pub(super) struct Accepting {
+    pub(super) save: super::Save,
+    pub(super) target: Option<crate::accepted::Target>,
+    /// A replay's hold on the target, taken before it read the header it installs.
+    pub(super) held: Option<super::setup::HeldTarget>,
+}
+
+/// Writes what a commit saves before its config is in force; a saved header comes back with
+/// whether it outlasts a power loss.
+async fn write_save(
+    home: &Arc<concord_platform::HomeDir>,
+    save: super::Save,
+) -> Result<Option<(crate::accepted::Durable, crate::accepted::Header)>, Failure> {
+    match save {
+        super::Save::Nothing => Ok(None),
+        super::Save::Working(bytes) => {
+            crate::apply::save_profile(home, bytes).await?;
+            Ok(None)
+        }
+        super::Save::Header(header) => {
+            let home = home.clone();
+            let saved = crate::ops::on_parse_stack(move || {
+                crate::accepted::save_header(&home, &header).map(|durable| (durable, *header))
+            })
+            .await??;
+            Ok(Some(saved))
+        }
     }
 }
 
@@ -428,10 +514,9 @@ impl Engine {
         selections: Arc<concord_group::SelectionStore>,
         built: crate::apply::Built,
         prepared_mitm: super::mitm::PreparedApply,
-        save: Option<Vec<u8>>,
+        accepting: Accepting,
         host_credential: Option<String>,
         on_committed: Option<super::OnCommitted>,
-        controller: String,
     ) -> Result<(), Failure> {
         let crate::apply::Built {
             runtime,
@@ -444,7 +529,6 @@ impl Engine {
             restore_selections,
             ..
         } = built;
-        let fell_back = applied.fell_back;
         let mut on_committed = on_committed;
         let committed = async {
             let mesh = self
@@ -455,9 +539,13 @@ impl Engine {
                 .is_running()
                 .then(|| self.watchdog_config_for_options(&merged_options, &applied));
             let watchdog = self.watchdog.prepare(next_watchdog);
-            if let Some(bytes) = save {
-                crate::apply::save_profile(&home, bytes).await?;
-            }
+            let Accepting { save, target, held } = accepting;
+            // Held until the config is announced, so no pick is saved onto the target it replaces.
+            let mut accepted = match held {
+                Some(held) => held,
+                None => self.accepted.clone().lock_owned().await,
+            };
+            let durable = write_save(&home, save).await?;
             let selected = if restore_selections {
                 self.selected_file.open(&home).await
             } else {
@@ -479,27 +567,39 @@ impl Engine {
             }
             self.warnings.store(Arc::new(warnings));
             self.selected_file.install(selected, &outbounds);
+            let refuses_all = applied.fell_back;
             self.install_committed_state(&mut state, &runtime, applied);
+            if refuses_all {
+                self.close_all_connections();
+            }
+            *accepted = target;
             self.watchdog.start(watchdog);
-            self.publish_change(&mut seq, origin, Change::Applied);
-            drop(seq);
             if let Some(line) = &host_credential {
                 self.set_host_credential(line);
             }
             let applied_ref = state.as_ref().expect("applied installed in commit");
-            // The request settles as soon as its config is in force: the controller settings it
-            // takes must not wait for the disk work below.
+            // What the config admits is in force on the listeners and the controller before it
+            // is announced, so a credential or port it drops admits no one after that.
+            self.shared
+                .tunnel
+                .set_status(concord_tunnel::TunnelStatus::Running);
+            self.hand_over_listeners(applied_ref).await;
             if let Some(settle) = on_committed.take() {
-                settle(if fell_back {
-                    Outcome::InstalledDefault {
-                        log_level: applied_ref.general.log_level,
-                    }
-                } else {
-                    Outcome::Installed {
-                        general: &applied_ref.general,
-                        controller: Some(&controller),
-                    }
+                settle(Outcome::Installed {
+                    general: &applied_ref.general,
+                    external_ui: applied_ref.external_ui.as_ref(),
                 });
+            }
+            self.publish_change(&mut seq, origin, Change::Applied);
+            drop(seq);
+            drop(accepted);
+            // Only a header known to outlast a power loss lets what it replaced go.
+            if let Some((crate::accepted::Durable::Yes, header)) = durable {
+                let sweeper = home.clone();
+                crate::ops::on_parse_stack(move || {
+                    crate::accepted::sweep(&sweeper, header.body.as_ref());
+                })
+                .await?;
             }
             self.start_applied_services(
                 &home,
@@ -561,18 +661,17 @@ impl Engine {
         deferred_geo: Vec<concord_rules::geo::GeoFile>,
         rule_providers: Arc<crate::resources::RuleProviders>,
     ) {
-        self.shared
-            .tunnel
-            .set_status(concord_tunnel::TunnelStatus::Running);
         // Before the TUN is reconciled: its route address sets are resolved against these.
         self.shared
             .rule_providers
             .store(Some(Arc::clone(&rule_providers)));
-        // The old config's DNS and listeners are handed over before the MITM index is written and
-        // before its saver is told to stop: its credentials must not admit anyone during a disk wait,
-        // and a query its resolver took after the last snapshot would hand out an address no file holds.
+        // The old config's DNS is handed over before the MITM index is written and before its
+        // saver is told to stop: a query its resolver took after the last snapshot would hand out
+        // an address no file holds.
         self.sync_dns_server(applied, runtime).await;
-        self.reconcile_listeners(applied).await;
+        if self.is_running() && self.shared.host.tun == crate::TunOwner::Core {
+            self.reconcile_tun(applied).await;
+        }
         self.mitm.finish_post_commit(post_commit).await;
         if let Some(old) = retiring {
             old.cancel();

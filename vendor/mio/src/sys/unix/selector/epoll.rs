@@ -14,9 +14,9 @@ cfg_io_source! {
 
 // Concord: a timed wait hands its nanoseconds to `epoll_pwait2` (Linux 5.11), so a timer due in 29.4 ms is not
 // waited for the 30 ms that `epoll_wait`'s rounded-up milliseconds give. After ENOSYS (older kernel) or EPERM (a
-// seccomp filter) every wait falls back to `epoll_wait`. Android keeps `epoll_wait`: its app seccomp policy can
-// kill a process for a syscall bionic does not expose.
-#[cfg(target_os = "linux")]
+// seccomp filter) every wait falls back to `epoll_wait`. Android and OHOS keep `epoll_wait` because their app
+// seccomp policies can kill the process with SIGSYS before the syscall returns.
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 mod pwait2 {
     use std::io;
     use std::os::fd::{AsRawFd, OwnedFd};
@@ -106,7 +106,7 @@ impl Selector {
     }
 
     pub fn select(&self, events: &mut Events, timeout: Option<Duration>) -> io::Result<()> {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         if let Some(result) = timeout.and_then(|timeout| pwait2::select(&self.ep, events, timeout)) {
             return result;
         }

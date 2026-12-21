@@ -21,7 +21,7 @@ fn standalone() -> (Arc<Control>, Arc<Engine>) {
     let bus = EventBus::new();
     let engine = Engine::new(EngineConfig {
         sink: bus.clone(),
-        android: false,
+        host: concord_engine::HostProfile::native(),
         platform: Arc::new(NativePlatform::new()),
     });
     engine.set_profile_controller(true);
@@ -61,7 +61,7 @@ async fn a_reload_that_read_its_profile_before_a_restart_is_refused_in_the_next_
         .status()
         .unwrap();
     assert!(made.success());
-    control.set_profile_source(fifo.clone());
+    control.set_started_from(Some(fifo.clone()), None);
 
     let reload = tokio::spawn({
         let control = control.clone();
@@ -124,7 +124,7 @@ async fn a_started_profile_read_before_the_home_switched_is_refused() {
         .status()
         .unwrap();
     assert!(made.success());
-    control.set_profile_source(fifo.clone());
+    control.set_started_from(Some(fifo.clone()), None);
     let reload = tokio::spawn({
         let control = control.clone();
         async move {
@@ -169,7 +169,7 @@ async fn a_refused_reload_from_the_last_lifetime_leaves_the_next_one_as_it_is() 
         .status()
         .unwrap();
     assert!(made.success());
-    control.set_profile_source(fifo.clone());
+    control.set_started_from(Some(fifo.clone()), None);
     let reload = tokio::spawn({
         let control = control.clone();
         async move {
@@ -187,24 +187,21 @@ async fn a_refused_reload_from_the_last_lifetime_leaves_the_next_one_as_it_is() 
 
     control.shutdown().await;
     init(&control, b.path()).await;
-    std::fs::write(b.path().join("config.yaml"), "rules:\n  - MATCH,DIRECT\n").unwrap();
-    control
-        .config_apply(ConfigApplyParams::default())
-        .await
-        .unwrap();
     let profile = b.path().join("profile.yaml");
     std::fs::write(&profile, "rules:\n  - MATCH,DIRECT\n").unwrap();
+    let whole = ConfigApplyParams {
+        source: ApplySource::Whole {
+            path: profile.to_str().unwrap().to_string(),
+            setup: ApplySetup::default(),
+        },
+    };
+    control.config_apply(whole.clone()).await.unwrap();
     std::fs::remove_file(b.path().join("config.yaml")).unwrap();
     std::fs::create_dir(b.path().join("config.yaml")).unwrap();
     control
-        .config_apply(ConfigApplyParams {
-            profile: Some(ProfileRef {
-                path: profile.to_str().unwrap().to_string(),
-            }),
-            ..ConfigApplyParams::default()
-        })
+        .config_apply(whole)
         .await
-        .expect_err("the merged profile cannot be saved over a directory");
+        .expect_err("the profile cannot be saved over a directory");
     let failed = control
         .engine_state(EngineStateParams::default())
         .await
@@ -237,6 +234,51 @@ async fn a_refused_reload_from_the_last_lifetime_leaves_the_next_one_as_it_is() 
         "the refusal of the last lifetime's reload replaced the next one's failure"
     );
     assert_eq!(*control.external_controller().borrow(), controller);
+    control.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_apply_goes_ahead_of_a_reload_still_waiting_for_its_profile() {
+    let (home, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (control, _engine) = standalone();
+    init(&control, home.path()).await;
+    let fifo = outside.path().join("profile.yaml");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    control.set_started_from(Some(fifo.clone()), None);
+    let reload = tokio::spawn({
+        let control = control.clone();
+        async move {
+            control
+                .reload_profile_as(Origin::Controller, Reload::Started)
+                .await
+        }
+    });
+    let mut writer = tokio::task::spawn_blocking({
+        let fifo = fifo.clone();
+        move || std::fs::OpenOptions::new().write(true).open(fifo).unwrap()
+    })
+    .await
+    .unwrap();
+
+    let profile = home.path().join("profile.yaml");
+    std::fs::write(&profile, "rules:\n  - MATCH,DIRECT\n").unwrap();
+    let whole = ConfigApplyParams {
+        source: ApplySource::Whole {
+            path: profile.to_str().unwrap().to_string(),
+            setup: ApplySetup::default(),
+        },
+    };
+    timeout(PATIENCE, control.config_apply(whole))
+        .await
+        .expect("the apply waited for the reload's profile")
+        .unwrap();
+    writer.write_all(b"rules:\n  - MATCH,REJECT\n").unwrap();
+    drop(writer);
+    timeout(PATIENCE, reload).await.unwrap().unwrap().unwrap();
     control.shutdown().await;
 }
 
@@ -280,8 +322,38 @@ async fn a_reload_refuses_a_pipe_and_takes_a_file_larger_than_a_message() {
     );
     assert!(error.message.contains("open "), "{error:?}");
     timeout(PATIENCE, reload(&huge)).await.unwrap().unwrap();
-    control.set_profile_source(huge.clone());
+    control.set_started_from(Some(huge.clone()), None);
     let started = control.reload_profile_as(Origin::Controller, Reload::Started);
     timeout(PATIENCE, started).await.unwrap().unwrap();
+    control.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_profile_fed_once_is_read_once_however_its_recipe_spells_it() {
+    let home = tempfile::tempdir().unwrap();
+    let (control, _engine) = standalone();
+    init(&control, home.path()).await;
+    let fifo = home.path().join("feed.yaml");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    std::fs::create_dir(home.path().join("x")).unwrap();
+    let tweaks = home.path().join("tweaks.yaml");
+    let update = "compose:\n  source: {path: x/../feed.yaml}\n  patch:\n    - {op: replace, path: /mode, value: global}\n";
+    std::fs::write(&tweaks, update).unwrap();
+    control.set_started_from(Some(fifo.clone()), Some(tweaks));
+    let feeder = std::thread::spawn(move || {
+        std::fs::write(&fifo, "mode: direct\nrules: ['MATCH,DIRECT']\n").unwrap();
+    });
+    let reload = control.reload_profile_as(Origin::Controller, Reload::Started);
+    let reloaded = timeout(PATIENCE, reload).await;
+    reloaded
+        .expect("the profile fed once was opened again")
+        .unwrap();
+    feeder.join().unwrap();
+    let general = control.config_general(Empty {}).await.unwrap();
+    assert_eq!(general.mode, TunnelMode::Global);
     control.shutdown().await;
 }

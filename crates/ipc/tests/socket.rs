@@ -114,7 +114,7 @@ async fn connect(limit: Option<u64>) -> Core {
     let bus = EventBus::new();
     let engine = Engine::new(EngineConfig {
         sink: bus.clone(),
-        android: false,
+        host: concord_engine::HostProfile::native(),
         platform: Arc::new(NativePlatform::new()),
     });
     let control = Control::new(engine.clone(), bus.clone(), ControlOptions::default());
@@ -185,7 +185,9 @@ async fn a_real_engine_runs_from_hello_to_a_closed_connection_over_the_socket() 
         .await;
     let state = peer.ok("engine.state", json!({})).await;
     assert_eq!(state["snapshot"]["state"], "initialized", "{state}");
-    let applied = peer.ok("config.apply", json!({})).await;
+    let profile = home.join("config.yaml");
+    let source = json!({"whole": {"path": profile.to_str().unwrap()}});
+    let applied = peer.ok("config.apply", json!({"source": source})).await;
     assert_eq!(applied["warnings"], json!([]));
 
     let groups = peer.ok("proxy.groups", Value::Null).await;

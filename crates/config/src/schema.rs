@@ -15,24 +15,11 @@ fn key_tiers(tiers: &keys::Tiers, defaults: Value) -> Value {
     json!({"t0": tiers.t0, "t1": tiers.t1, "t2": tiers.t2, "inert": tiers.inert, "defaults": defaults})
 }
 
-/// What a profile that leaves a key out gets, which is mihomo's default.
 fn section_defaults(section: &str) -> Value {
-    let dns = keys::dns_defaults();
-    Value::Object(match section {
-        "" => keys::general_defaults(),
-        "dns" => dns,
-        "dns.fallback-filter" => match dns.get("fallback-filter") {
-            Some(Value::Object(filter)) => filter.clone(),
-            _ => Map::new(),
-        },
-        "tun" => keys::tun_defaults(),
-        "sniffer" => keys::sniffer_defaults(),
-        "ntp" => keys::ntp_defaults(),
-        "geox-url" => keys::geox_defaults(),
-        "profile" => keys::profile_defaults(),
-        "mesh.tailscale" => keys::mesh_tailscale_defaults(),
-        _ => Map::new(),
-    })
+    if section.is_empty() {
+        return Value::Object(keys::general_defaults());
+    }
+    keys::default_at(section.split('.')).unwrap_or_else(|| json!({}))
 }
 
 fn names<T: Copy>(all: &[T], name: fn(T) -> &'static str) -> Value {

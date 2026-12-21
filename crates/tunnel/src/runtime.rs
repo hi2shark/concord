@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::io;
+use std::num::NonZeroUsize;
 use std::pin::pin;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -11,9 +12,9 @@ use concord_common::mesh::MeshClaims;
 use concord_common::packet::PacketSession;
 use concord_common::scripts::ScriptHooks;
 use concord_common::{
-    Address, BoxStream, DialEnv, FindProcessMode, FlowHandler, FlowKey, FlowMeta, HostResolver,
-    InboundKind, Initiator, IpVersion, LookupIps, ProcessInfo, Tasks, TunnelMode, UdpFlow,
-    UdpPayload, UdpReply,
+    Address, Answer, BoxStream, DialEnv, FindProcessMode, FlowHandler, FlowKey, FlowMeta,
+    HostResolver, InboundKind, Initiator, IpVersion, LookupIps, ProcessInfo, Tasks, TunnelMode,
+    UdpFlow, UdpPayload, UdpReply,
 };
 use concord_dns::Resolver;
 use concord_group::{Outbounds, Touch};
@@ -27,14 +28,12 @@ use tokio_util::sync::CancellationToken;
 use crate::dns_upstream::DnsUpstreams;
 use crate::flow::{FlowState, MeshUse};
 use crate::intercept::{ConnInterceptor, UpstreamDialer};
-use crate::route::{Decision, route};
+use crate::route::route;
 use crate::sniff::Dispatcher;
 use crate::table::ConnTable;
 use crate::tcp;
 use crate::udp::UdpNat;
 use crate::upstream::TunnelUpstream;
-
-pub const DEFAULT_UDP_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The routing program and services for one applied config.
 pub struct Runtime {
@@ -56,6 +55,7 @@ pub struct Runtime {
     /// routed by these.
     live: ArcSwap<LiveOptions>,
     pub(crate) owner_cache: OwnerCache,
+    refuse_all: bool,
 }
 
 pub struct Parts {
@@ -70,6 +70,8 @@ pub struct Parts {
     pub upstreams: DnsUpstreams,
     /// The options that come into force with the config.
     pub live: LiveOptions,
+    /// Whether every flow but the core's own is refused.
+    pub refuse_all: bool,
 }
 
 impl Runtime {
@@ -94,7 +96,13 @@ impl Runtime {
             upstreams: parts.upstreams,
             live: ArcSwap::from_pointee(parts.live),
             owner_cache: OwnerCache::default(),
+            refuse_all: parts.refuse_all,
         }
+    }
+
+    /// The core's own flows stay open: what the next config downloads goes through this one.
+    pub(crate) fn refuses(&self, kind: InboundKind) -> bool {
+        self.refuse_all && kind != InboundKind::Inner
     }
 
     pub(crate) fn live(&self) -> LiveOptions {
@@ -235,7 +243,6 @@ impl OwnerCache {
 pub struct LiveOptions {
     pub mode: TunnelMode,
     pub find_process_mode: FindProcessMode,
-    pub udp_timeout: Duration,
 }
 
 impl Default for LiveOptions {
@@ -243,7 +250,6 @@ impl Default for LiveOptions {
         LiveOptions {
             mode: TunnelMode::Rule,
             find_process_mode: FindProcessMode::Off,
-            udp_timeout: DEFAULT_UDP_TIMEOUT,
         }
     }
 }
@@ -323,13 +329,20 @@ impl Tunnel {
     }
 
     /// Flows run on `tasks`; they end when the connection table closes them, not when the engine
-    /// stops.
-    pub fn new(table: Arc<ConnTable>, loopback: Arc<LoopbackGuard>, tasks: Tasks) -> Self {
+    /// stops. `udp_flows` is how many UDP flows it holds at once; unset keeps its own.
+    pub fn with_udp_flows(
+        table: Arc<ConnTable>,
+        loopback: Arc<LoopbackGuard>,
+        tasks: Tasks,
+        udp_flows: Option<NonZeroUsize>,
+    ) -> Self {
+        let nat =
+            udp_flows.map_or_else(UdpNat::default, |flows| UdpNat::with_max_flows(flows.get()));
         Tunnel {
             inner: Arc::new(Inner {
                 table,
                 loopback,
-                nat: UdpNat::default(),
+                nat,
                 tasks,
                 interceptor: ArcSwapOption::empty(),
                 runtime: ArcSwapOption::empty(),
@@ -463,96 +476,22 @@ impl Tunnel {
             lookup: None,
         }
     }
-
-    /// `route.check`: the route the rules give a name right now, with nothing
-    /// dialled, no `lazy` group woken, and no name resolved beyond what rules need.
-    pub async fn explain(&self, host: &Address, proxy: Option<&str>) -> Option<RouteExplanation> {
-        let runtime = self.inner.runtime.load_full()?;
-        let mut flow = tcp::inner_flow(host, concord_common::Network::Tcp, proxy);
-        crate::flow::pre_handle(&mut flow, &runtime.dns).ok()?;
-        let live = runtime.live();
-        let decision = route(&mut flow, &runtime, &live, Touch::No).await.ok()?;
-        Some(RouteExplanation::from_decision(&flow, decision))
-    }
-
-    /// `route.explain`: the decision for a flow whose metadata the caller spells out.
-    pub async fn explain_flow(&self, request: ExplainFlow) -> Result<RouteExplanation, String> {
-        let runtime = self
-            .inner
-            .runtime
-            .load_full()
-            .ok_or_else(|| "no config applied".to_string())?;
-        let mut flow = FlowState::new(request.meta);
-        if flow.host.is_some() {
-            flow.dst_ip = request.dst_ip.map(concord_common::addr::unmap);
-        }
-        flow.sniff_host = request.sniff_host;
-        flow.dscp = request.dscp;
-        if let Some(process) = request.process {
-            flow.process = Some(Arc::new(process));
-        }
-        crate::flow::pre_handle(&mut flow, &runtime.dns)?;
-        let live = runtime.live();
-        let decision = route(&mut flow, &runtime, &live, Touch::No)
-            .await
-            .map_err(|err| err.to_string())?;
-        Ok(RouteExplanation::from_decision(&flow, decision))
-    }
-
-    /// `resolveExit`: where a connection to `host` would leave now.
-    pub async fn exit_of(&self, host: &Address, proxy: Option<&str>) -> Option<String> {
-        let runtime = self.inner.runtime.load_full()?;
-        let mut flow = tcp::inner_flow(host, concord_common::Network::Tcp, proxy);
-        crate::flow::pre_handle(&mut flow, &runtime.dns).ok()?;
-        let live = runtime.live();
-        let decision = route(&mut flow, &runtime, &live, Touch::No).await.ok()?;
-        Some(decision.exit_name())
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct ExplainFlow {
-    pub meta: FlowMeta,
-    pub dst_ip: Option<std::net::IpAddr>,
-    pub sniff_host: Option<concord_common::Host>,
-    pub dscp: u8,
-    pub process: Option<concord_common::ProcessInfo>,
-}
-
-#[derive(Clone, Debug)]
-pub struct RouteExplanation {
-    pub target: String,
-    pub chain: Box<[Arc<str>]>,
-    pub rule: String,
-    pub payload: String,
-    pub remote: String,
-}
-
-impl RouteExplanation {
-    fn from_decision(flow: &FlowState, decision: Decision) -> Self {
-        let (rule, payload) = match &decision.rule {
-            Some(rule) => (rule.type_name.to_string(), rule.payload.to_string()),
-            None => (String::new(), String::new()),
-        };
-        RouteExplanation {
-            target: decision.target,
-            chain: decision.chain,
-            rule,
-            payload,
-            remote: flow.remote_text(),
-        }
-    }
 }
 
 impl FlowHandler for Tunnel {
     fn handle_tcp(&self, meta: FlowMeta, stream: BoxStream) {
         self.inner
             .tasks
-            .spawn_to_end(tcp::handle(self.inner.clone(), meta, stream, None));
+            .spawn_to_end(tcp::handle(self.inner.clone(), meta, stream, None, None));
     }
 
     fn handle_tcp_scoped(&self, meta: FlowMeta, stream: BoxStream, scope: CancellationToken) {
-        let task = tcp::handle(self.inner.clone(), meta, stream, Some(scope));
+        let task = tcp::handle(self.inner.clone(), meta, stream, Some(scope), None);
+        self.inner.tasks.spawn_to_end(task);
+    }
+
+    fn handle_tcp_answering(&self, meta: FlowMeta, stream: BoxStream, answer: Box<dyn Answer>) {
+        let task = tcp::handle(self.inner.clone(), meta, stream, None, Some(answer));
         self.inner.tasks.spawn_to_end(task);
     }
 
@@ -640,7 +579,8 @@ mod status_tests {
     #[tokio::test(start_paused = true)]
     async fn a_waiter_resumes_on_the_status_change_and_not_before() {
         let table = ConnTable::new(Arc::new(NullSink), crate::test_tasks());
-        let tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
+        let tunnel =
+            Tunnel::with_udp_flows(table, LoopbackGuard::new(false), crate::test_tasks(), None);
         let waiter = tokio::spawn({
             let tunnel = tunnel.clone();
             async move {

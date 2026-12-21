@@ -12,13 +12,13 @@ use concord_common::stream_buffer::{ReadBufferOptions, StreamBuffer};
 use concord_common::task::until_cancelled;
 use concord_common::waiters::Ticket;
 use concord_common::{
-    Address, BoxRead, BoxStream, BoxWrite, ConnEnd, ConnStep, EndReason, FlowMeta, InboundInfo,
-    InboundKind, Network, Stream,
+    Address, Answer, BoxRead, BoxStream, BoxWrite, ConnEnd, ConnStep, EndReason, FlowMeta,
+    InboundInfo, InboundKind, Network, Stream,
 };
 use concord_dns::UpstreamLookup;
 use concord_group::{SmartFlow, Touch};
 use concord_net::{Direction, Meter, RelayEnd, RelayOutcome, relay};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::time::{Instant, timeout_at};
 use tokio_util::future::FutureExt as _;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
@@ -32,6 +32,8 @@ use crate::smart::{self, SmartMeter, flow_end};
 use crate::table::{Registration, Tracked};
 use crate::target::{prepare, stream_target};
 
+#[cfg(test)]
+mod answering_tests;
 mod record;
 pub(crate) use record::{failed_record, new_record, record_of, server_host};
 
@@ -57,6 +59,7 @@ pub(crate) async fn handle(
     meta: FlowMeta,
     stream: BoxStream,
     scope: Option<CancellationToken>,
+    answer: Option<Box<dyn Answer>>,
 ) {
     let accepted = Instant::now();
     let closing = inner.table.closing();
@@ -65,7 +68,7 @@ pub(crate) async fn handle(
         return;
     };
     let setting_up =
-        set_up(&inner, runtime, meta, stream, accepted).with_cancellation_token(&closing);
+        set_up(&inner, runtime, meta, stream, accepted, answer).with_cancellation_token(&closing);
     let Some(Some(Some(SetUp {
         runtime,
         flow,
@@ -138,6 +141,7 @@ async fn set_up(
     meta: FlowMeta,
     mut stream: BoxStream,
     accepted: Instant,
+    answer: Option<Box<dyn Answer>>,
 ) -> Option<SetUp> {
     let mut flow = FlowState::new(meta);
     if !flow.valid() {
@@ -199,20 +203,25 @@ async fn set_up(
         &mut stream,
         &mut head,
         accepted + FIRST_BYTES_WINDOW,
+        answer.is_some(),
     )
     .await;
     let dialed = match dialed {
         Ok(dialed) => dialed,
-        Err(FailedDial {
-            error,
-            decision: Some(decision),
-        }) => {
-            inner
-                .table
-                .failed(|| failed_record(&flow, &decision, &error));
+        Err(FailedDial { error, decision }) => {
+            if let Some(decision) = decision {
+                inner
+                    .table
+                    .failed(|| failed_record(&flow, &decision, &error));
+            }
+            if let Some(answer) = answer {
+                answer.refuse(&error);
+                if let Err(err) = stream.shutdown().await {
+                    tracing::debug!("[TCP] refusing {}: {err}", flow.source_detail());
+                }
+            }
             return None;
         }
-        Err(_) => return None,
     };
     Some(SetUp {
         runtime,
@@ -231,10 +240,21 @@ async fn dial_reading_first_bytes(
     stream: &mut BoxStream,
     head: &mut Bytes,
     until: Instant,
+    answering: bool,
 ) -> Result<Dialed, FailedDial> {
     let live = runtime.live();
     // Pinned before the branch: moved into one arm or the other, it would be held twice.
     let mut dialing = pin!(dial_traced(inner, runtime, flow, &live));
+    if answering {
+        let dialed = dialing.await?;
+        stream.flush().await?;
+        if head.is_empty() && dialed.0.needs_handshake() {
+            let mut first = Vec::new();
+            read_first_bytes(stream, &mut first, until).await;
+            *head = first.into();
+        }
+        return Ok(dialed);
+    }
     if !head.is_empty() {
         return dialing.await;
     }
@@ -908,7 +928,8 @@ mod tests {
         use tokio::io::AsyncWriteExt as _;
 
         let table = ConnTable::new(Arc::new(NullSink), crate::test_tasks());
-        let tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
+        let tunnel =
+            Tunnel::with_udp_flows(table, LoopbackGuard::new(false), crate::test_tasks(), None);
         let direct = Arc::new(Plain(concord_common::OutboundInfo {
             name: Arc::from("DIRECT"),
             kind: concord_common::OutboundKind::Direct,
@@ -968,7 +989,8 @@ mod tests {
     #[tokio::test]
     async fn a_flow_holds_its_setup_and_its_dial_once() {
         let table = ConnTable::new(Arc::new(NullSink), crate::test_tasks());
-        let tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
+        let tunnel =
+            Tunnel::with_udp_flows(table, LoopbackGuard::new(false), crate::test_tasks(), None);
         let inner = tunnel.inner().clone();
         let runtime = test_runtime(&tunnel, &inner, GateOutbound::arc(false, []));
         let live = runtime.live();
@@ -986,6 +1008,7 @@ mod tests {
             &mut client,
             &mut head,
             Instant::now(),
+            false,
         ));
         assert!(racing < dial + 1024, "{racing} bytes for a dial of {dial}");
 
@@ -995,8 +1018,9 @@ mod tests {
             for_set_up,
             stream(),
             Instant::now(),
+            None,
         ));
-        let handled = size_of_val(&handle(inner.clone(), for_handle, stream(), None));
+        let handled = size_of_val(&handle(inner.clone(), for_handle, stream(), None, None));
         assert!(
             handled < setting_up + 2048,
             "{handled} bytes for a setup of {setting_up}"

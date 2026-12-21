@@ -50,6 +50,20 @@ pub(crate) fn resolve_host(allow_lan: bool, bind_address: &str) -> io::Result<Bi
     }
 }
 
+pub(crate) fn bound_addr(
+    tcp: Option<SocketAddr>,
+    udp: Option<&UdpSocket>,
+) -> io::Result<SocketAddr> {
+    match (tcp, udp) {
+        (Some(local), _) => Ok(local),
+        (None, Some(udp)) => udp.local_addr(),
+        (None, None) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "no network to listen on",
+        )),
+    }
+}
+
 fn candidates(host: BindHost, port: u16) -> Vec<SocketAddr> {
     match host {
         BindHost::Ip(ip) => vec![SocketAddr::new(ip, port)],

@@ -292,6 +292,9 @@ pub(crate) struct DeviceConfig {
     /// Device GUID on Windows.
     #[cfg(windows)]
     pub(crate) device_guid: Option<u128>,
+    // Concord: the GUID for the name of one create attempt.
+    #[cfg(windows)]
+    pub(crate) device_guid_of: Option<fn(&str) -> u128>,
     #[cfg(windows)]
     pub(crate) wintun_log: Option<bool>,
     /// Path to the wintun file on Windows.
@@ -887,6 +890,9 @@ pub struct DeviceBuilder {
     mac_addr: Option<[u8; 6]>,
     #[cfg(windows)]
     device_guid: Option<u128>,
+    // Concord: see `device_guid_of`.
+    #[cfg(windows)]
+    device_guid_of: Option<fn(&str) -> u128>,
     #[cfg(windows)]
     wintun_log: Option<bool>,
     #[cfg(windows)]
@@ -1055,6 +1061,13 @@ impl DeviceBuilder {
     #[cfg(windows)]
     pub fn device_guid(mut self, device_guid: u128) -> Self {
         self.device_guid = Some(device_guid);
+        self
+    }
+    // Concord: an unnamed device may change its name between create attempts, so a GUID that
+    // follows the name is asked for on each one. `device_guid` takes precedence.
+    #[cfg(windows)]
+    pub fn device_guid_of(mut self, guid_of: fn(&str) -> u128) -> Self {
+        self.device_guid_of = Some(guid_of);
         self
     }
     /// Enables or disables Wintun logging.
@@ -1295,6 +1308,8 @@ impl DeviceBuilder {
             layer: self.layer.take(),
             #[cfg(windows)]
             device_guid: self.device_guid.take(),
+            #[cfg(windows)]
+            device_guid_of: self.device_guid_of.take(),
             #[cfg(windows)]
             wintun_log: self.wintun_log.take(),
             #[cfg(windows)]

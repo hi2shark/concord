@@ -252,7 +252,7 @@ async fn refused_redirect(location: &str, reason: &str) {
     let engine = Engine::new(EngineConfig {
         platform: Arc::new(concord_platform::NativePlatform::new()),
         sink: events.clone(),
-        android: false,
+        host: crate::HostProfile::native(),
     });
     let config = format!(
         "mitm:\n  enable: true\n  modules:\n    - name: m\n      text: \"[Script]\\nS = type=generic, script-path=http://127.0.0.1:{port}/s.js\\n\"\nrules:\n  - MATCH,DIRECT\n"
@@ -466,6 +466,14 @@ async fn cross_origin_redirect_strips_credentials_and_custom_headers_stickily() 
             "/not-modified",
             reply("304 Not Modified", "Location: /same-dest\r\n", b""),
         ),
+        (
+            "/not-modified-gzip",
+            reply(
+                "304 Not Modified",
+                "ETag: \"v1\"\r\nContent-Encoding: gzip\r\n",
+                b"",
+            ),
+        ),
     ]))
     .await;
     let bounce_start_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -603,7 +611,8 @@ async fn cross_origin_redirect_strips_credentials_and_custom_headers_stickily() 
         );
     }
 
-    // 4. 304 Not Modified with Location must not follow redirect.
+    // 4. 304 Not Modified with Location must not follow redirect, and one that names gzip
+    //    arrives with its headers and no content.
     let (not_mod_head, _) = fetch_collect(
         &*engine.shared.fetcher,
         request(port_a, "/not-modified", &[]),
@@ -611,6 +620,15 @@ async fn cross_origin_redirect_strips_credentials_and_custom_headers_stickily() 
     .await
     .unwrap();
     assert_eq!(not_mod_head.status, 304);
+    let (not_mod_gz_head, not_mod_gz_body) = fetch_collect(
+        &*engine.shared.fetcher,
+        request(port_a, "/not-modified-gzip", &[]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(not_mod_gz_head.status, 304);
+    assert_eq!(not_mod_gz_head.header("etag"), Some("\"v1\""));
+    assert!(not_mod_gz_body.is_empty());
 
     // 5. Cross-host redirect on the SAME scheme and SAME effective port
     //    (http://127.0.0.1:{port} -> http://localhost:{port} -> http://127.0.0.1:{port}).

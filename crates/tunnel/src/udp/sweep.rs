@@ -17,12 +17,13 @@ pub(super) async fn scan(inner: Arc<Inner>) {
     loop {
         tick.tick().await;
         let now = nat.clock.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-        let limit = u32::try_from(inner.live().udp_timeout.as_secs()).unwrap_or(u32::MAX);
-        let idle = |since: u32| now.wrapping_sub(since) >= limit;
+        let idle = |since: &AtomicU32, limit: &AtomicU32| {
+            now.wrapping_sub(since.load(Ordering::Relaxed)) >= limit.load(Ordering::Relaxed)
+        };
 
         let mut expired_flows = Vec::new();
         nat.flows.retain(|_, flow| {
-            let keep = !idle(flow.last_active.load(Ordering::Relaxed));
+            let keep = !idle(&flow.last_active, &flow.idle);
             if !keep {
                 expired_flows.push((flow.clone(), flow.take_for_retire()));
             }
@@ -33,7 +34,7 @@ pub(super) async fn scan(inner: Arc<Inner>) {
             .iter()
             .filter_map(|slot| {
                 let session = slot.value().ready()?;
-                idle(session.last_active.load(Ordering::Relaxed)).then(|| session.clone())
+                idle(&session.last_active, &session.idle).then(|| session.clone())
             })
             .collect();
         finish_expired(expired_flows, expired_sessions);

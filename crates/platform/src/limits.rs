@@ -2,7 +2,7 @@
 const PRESSURE_NUMERATOR: u64 = 3;
 #[cfg(unix)]
 const PRESSURE_DENOMINATOR: u64 = 4;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 const DARWIN_OPEN_MAX: u64 = 10_240;
 
 #[cfg(unix)]
@@ -44,7 +44,7 @@ mod unix {
         fd_limit().map(pressure_ceiling_for)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     fn platform_cap() -> u64 {
         let mut value: libc::c_int = 0;
         let mut len = std::mem::size_of::<libc::c_int>();
@@ -65,7 +65,7 @@ mod unix {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     fn platform_cap() -> u64 {
         u64::MAX
     }
@@ -98,6 +98,22 @@ mod unix {
     pub fn open_fd_count() -> Option<usize> {
         let entries = std::fs::read_dir("/proc/self/fd").ok()?.count();
         Some(entries.saturating_sub(1))
+    }
+
+    /// iOS has no public call that lists a process's descriptors, so each number under the limit is
+    /// asked for. [`FdPressure`] counts only once the low descriptors are used up.
+    #[cfg(any(target_os = "ios", all(test, target_os = "macos")))]
+    fn count_open_below(limit: u64) -> usize {
+        let end = libc::c_int::try_from(limit).unwrap_or(libc::c_int::MAX);
+        (0..end)
+            // SAFETY: `F_GETFD` takes no pointer and fails on a number that is not open.
+            .filter(|&fd| unsafe { libc::fcntl(fd, libc::F_GETFD) } != -1)
+            .count()
+    }
+
+    #[cfg(target_os = "ios")]
+    pub fn open_fd_count() -> Option<usize> {
+        fd_limit().map(count_open_below)
     }
 
     #[cfg(target_os = "macos")]
@@ -138,7 +154,12 @@ mod unix {
         }
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )))]
     pub fn open_fd_count() -> Option<usize> {
         None
     }
@@ -258,6 +279,16 @@ mod unix {
             let before = open_fd_count().unwrap();
             let files: Vec<File> = (0..64).map(|_| File::open("/dev/null").unwrap()).collect();
             let after = open_fd_count().unwrap();
+            assert!(after >= before + files.len() / 2, "{before} -> {after}");
+        }
+
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn open_descriptors_are_counted_by_probing() {
+            let limit = raise_fd_limit().unwrap();
+            let before = count_open_below(limit);
+            let files: Vec<File> = (0..64).map(|_| File::open("/dev/null").unwrap()).collect();
+            let after = count_open_below(limit);
             assert!(after >= before + files.len() / 2, "{before} -> {after}");
         }
 

@@ -2,6 +2,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use concord_common::RouteStamp;
+use concord_common::addr::unmap;
 use concord_common::sync::lock;
 use concord_download::http::Target;
 use futures_util::StreamExt;
@@ -260,13 +261,6 @@ pub(super) fn mentions_ip(body: &str) -> bool {
         .filter_map(|token| token.parse::<IpAddr>().ok())
         .map(unmap)
         .any(is_public)
-}
-
-fn unmap(addr: IpAddr) -> IpAddr {
-    match addr {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(addr, IpAddr::V4),
-        IpAddr::V4(_) => addr,
-    }
 }
 
 /// Global unicast the way Go defines it, minus private, ULA and the RFC 6598

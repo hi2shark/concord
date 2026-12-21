@@ -4,7 +4,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use concord_common::addr::unmap;
+use concord_common::addr::{unmap, unmap_socket};
 use concord_common::error::context;
 use concord_common::mesh::{Refused, TAILSCALE, same_name};
 use concord_common::packet::{UdpIp, UdpTarget};
@@ -113,13 +113,6 @@ async fn borrow_tunnel(
             Ok(None)
         }
         Err(TunnelGenErr::Io(err)) => Err(err),
-    }
-}
-
-fn unmap_socket(addr: SocketAddr) -> SocketAddr {
-    match unmap(addr.ip()) {
-        IpAddr::V4(v4) => SocketAddr::new(IpAddr::V4(v4), addr.port()),
-        IpAddr::V6(_) => addr,
     }
 }
 

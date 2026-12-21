@@ -979,8 +979,7 @@ fn engine_with_mesh_starter(
     config: EngineConfig,
     starter: concord_mesh::test_support::TestNodeStarter,
 ) -> Arc<Engine> {
-    let loopback_enabled = !config.android;
-    Engine::build_with(config, loopback_enabled, None, move |platform, tasks| {
+    Engine::build_with(config, None, move |platform, tasks| {
         concord_mesh::test_support::mesh_with_starter(platform, tasks, starter)
     })
 }
@@ -1117,6 +1116,7 @@ async fn mesh_control_ips(engine: &Engine) -> Vec<IpAddr> {
         .v4
 }
 
+#[cfg(feature = "script")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mesh_self_dns_skips_the_dns_script_that_answers_on_the_listener() {
     let main = Ipv4Addr::new(192, 0, 2, 10);
@@ -3396,6 +3396,7 @@ async fn retired_in_flight_query_paused_before_recheck_absorbs_late_callbacks() 
             sock_opts: Default::default(),
             ipv6: false,
             store_fake_ip: false,
+            cache_entries: None,
             tasks: engine.shared.proxy_tasks.tasks(),
             scripts: engine.shared.scripts.clone(),
             mesh: Some(barrier_claims),
@@ -5326,7 +5327,7 @@ impl ClaimRig {
         concord_common::intercept::Route,
         concord_common::intercept::UpstreamRequest,
     ) {
-        use concord_common::intercept::{InterceptFlow, UpstreamRequest};
+        use concord_common::intercept::{FlowName, InterceptFlow, UpstreamRequest};
         use concord_common::mesh::TAILSCALE;
         use concord_common::{ConnTiming, FlowMeta, InboundInfo, InboundKind, Network};
 
@@ -5338,8 +5339,7 @@ impl ClaimRig {
                 src: "127.0.0.1:40000".parse().unwrap(),
                 dst: Address::Domain(dst.into(), 80),
             },
-            host: Some(sniffed.unwrap_or(dst).into()),
-            sniffed: sniffed.is_some(),
+            name: FlowName::new(Some(dst.into()), sniffed.map(Into::into)),
             dst_ip: None,
             port: 80,
             timing: ConnTiming::default(),

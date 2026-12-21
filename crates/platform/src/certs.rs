@@ -5,7 +5,8 @@ use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
 
 /// Android: only the two system stores, so a user-installed CA never joins the
-/// trust set. Elsewhere: the OS store through `rustls-native-certs`.
+/// trust set. HarmonyOS: its system store, which `rustls-native-certs` does not know.
+/// Elsewhere: the OS store through `rustls-native-certs`.
 pub fn system_root_certs() -> Vec<CertificateDer<'static>> {
     #[cfg(target_os = "android")]
     {
@@ -14,7 +15,11 @@ pub fn system_root_certs() -> Vec<CertificateDer<'static>> {
             Path::new("/apex/com.android.conscrypt/cacerts"),
         ])
     }
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    #[cfg(target_env = "ohos")]
+    {
+        certs_from_dirs(&[Path::new("/etc/security/certificates")])
+    }
+    #[cfg(any(target_os = "macos", linux_host, target_os = "windows"))]
     {
         let loaded = rustls_native_certs::load_native_certs();
         for err in &loaded.errors {
@@ -76,7 +81,7 @@ mod tests {
         assert_eq!(certs[0].as_ref(), b"hello");
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", linux_host, target_os = "windows"))]
     #[test]
     fn the_os_store_is_not_empty() {
         assert!(!system_root_certs().is_empty());

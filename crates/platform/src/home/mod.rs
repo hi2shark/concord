@@ -597,6 +597,15 @@ impl HomeDir {
         self.replace_with(path.as_ref(), true, |file| file.write_all(bytes))
     }
 
+    /// [`replace_private`](Self::replace_private) for content that is streamed.
+    pub fn replace_private_with(
+        &self,
+        path: impl AsRef<Path>,
+        fill: impl FnOnce(&mut File) -> io::Result<()>,
+    ) -> Result<(), ReplaceError> {
+        self.replace_with(path.as_ref(), true, fill)
+    }
+
     pub(super) fn replace_with(
         &self,
         path: &Path,

@@ -51,8 +51,9 @@ impl Tuic {
             .users
             .iter()
             .map(|(raw, password)| {
-                let uuid = uuid::Uuid::parse_str(raw)
-                    .map_err(|_| ServerError::Invalid("invalid tuic user uuid".to_owned()))?;
+                let uuid = uuid::Uuid::parse_str(raw).map_err(|err| {
+                    ServerError::Invalid(format!("invalid tuic user uuid {raw:?}: {err}"))
+                })?;
                 Ok((
                     *uuid.as_bytes(),
                     (password.clone(), Arc::from(uuid.to_string())),
@@ -95,6 +96,7 @@ impl Tuic {
                 initial_mtu: None,
                 mtu_discovery_upper_bound: None,
                 congestion: controller(&server.congestion, &server.bbr_profile, server.cwnd),
+                limit: None,
             }
             .build(),
         );

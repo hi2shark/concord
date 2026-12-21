@@ -54,6 +54,7 @@ pub(super) struct WgConfig {
     pub(super) remote_dns: Vec<DnsServer>,
     pub(super) refresh: Option<Duration>,
     pub(super) amnezia: Option<Arc<Settings>>,
+    pub(super) tcp_buffers: Option<crate::stack::TcpBufferCeilings>,
 }
 
 fn key(text: &str, what: &str) -> Result<[u8; 32], BuildError> {
@@ -137,7 +138,10 @@ pub(crate) fn dns_server(text: &str) -> Option<DnsServer> {
     Some(DnsServer { addr, transport })
 }
 
-pub(super) fn parse(opts: &WireGuardOpts) -> Result<WgConfig, BuildError> {
+pub(super) fn parse(
+    opts: &WireGuardOpts,
+    tcp_buffers: Option<crate::stack::TcpBufferCeilings>,
+) -> Result<WgConfig, BuildError> {
     let amnezia = match &opts.amnezia {
         Some(amnezia) => Settings::parse(amnezia)?.map(Arc::new),
         None => None,
@@ -206,6 +210,7 @@ pub(super) fn parse(opts: &WireGuardOpts) -> Result<WgConfig, BuildError> {
         Vec::new()
     };
     Ok(WgConfig {
+        tcp_buffers,
         private_key: key(&opts.private_key, "private key")?,
         addrs,
         mtu: mtu.clamp(MIN_MTU, MAX_MTU),
@@ -245,7 +250,7 @@ mod tests {
 
     #[test]
     fn a_bare_address_is_a_host_route_and_allowed_ips_default_to_everything() {
-        let config = parse(&opts()).unwrap();
+        let config = parse(&opts(), None).unwrap();
         assert_eq!(
             config.addrs,
             vec![IpNetwork::from_str("10.0.0.2/32").unwrap()]
@@ -262,27 +267,27 @@ mod tests {
     fn reserved_must_be_three_bytes() {
         let mut bad = opts();
         bad.peers[0].reserved = vec![1, 2];
-        assert!(parse(&bad).is_err());
+        assert!(parse(&bad, None).is_err());
         let mut good = opts();
         good.peers[0].reserved = vec![1, 2, 3];
-        assert_eq!(parse(&good).unwrap().peers[0].reserved, [1, 2, 3]);
+        assert_eq!(parse(&good, None).unwrap().peers[0].reserved, [1, 2, 3]);
     }
 
     #[test]
     fn keys_are_checked() {
         let mut bad = opts();
         bad.private_key = "nope".into();
-        assert!(parse(&bad).is_err());
+        assert!(parse(&bad, None).is_err());
         let mut short = opts();
         short.peers[0].public_key = "AAAA".into();
-        assert!(parse(&short).is_err());
+        assert!(parse(&short, None).is_err());
     }
 
     #[test]
     fn a_missing_local_address_is_an_error() {
         let mut bad = opts();
         bad.ip.clear();
-        assert!(parse(&bad).is_err());
+        assert!(parse(&bad, None).is_err());
     }
 
     #[test]
@@ -309,7 +314,7 @@ mod tests {
     fn amnezia_options_that_leave_the_wire_unchanged_build_a_plain_tunnel() {
         let mut plain = opts();
         plain.amnezia = Some(Default::default());
-        assert!(parse(&plain).unwrap().amnezia.is_none());
+        assert!(parse(&plain, None).unwrap().amnezia.is_none());
         let mut junk = opts();
         junk.amnezia = Some(AmneziaWgOpts {
             jc: 3,
@@ -317,6 +322,6 @@ mod tests {
             jmax: 70,
             ..AmneziaWgOpts::default()
         });
-        assert!(parse(&junk).unwrap().amnezia.is_some());
+        assert!(parse(&junk, None).unwrap().amnezia.is_some());
     }
 }

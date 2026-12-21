@@ -110,7 +110,7 @@ async fn an_android_engine_leaves_ports_below_1024_closed_without_a_fault() {
         tempfile::tempdir().unwrap(),
         |config| {
             Engine::new(EngineConfig {
-                android: true,
+                host: concord_engine::HostProfile::android(),
                 ..config
             })
         },
@@ -499,9 +499,20 @@ async fn serves_a_concord_client(
     tcp: std::net::SocketAddr,
     udp: std::net::SocketAddr,
 ) {
+    serves_in_a_profile("", listener, client, users, tcp, udp).await;
+}
+
+async fn serves_in_a_profile(
+    head: &str,
+    listener: &str,
+    client: &str,
+    users: [Option<&str>; 2],
+    tcp: std::net::SocketAddr,
+    udp: std::net::SocketAddr,
+) {
     let rig = Rig::new();
     rig.apply(&format!(
-        "proxies:\n  - {client}\nlisteners:\n  - {listener}\nrules:\n  - IN-NAME,in,DIRECT\n  - MATCH,out\n"
+        "{head}proxies:\n  - {client}\nlisteners:\n  - {listener}\nrules:\n  - IN-NAME,in,DIRECT\n  - MATCH,out\n"
     ))
     .await
     .unwrap_or_else(|err| panic!("{listener}: {err:?}"));
@@ -561,6 +572,29 @@ async fn a_quic_listener_whose_obfuscation_changes_serves_the_new_key_after_a_re
     })
     .await
     .expect("the reloaded listener serves the new key");
+    rig.engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_manual_memory_release_leaves_a_pooled_stream_in_use_open() {
+    let tcp = tcp_echo().await;
+    let (listener, client, _) = protocol_cases(port_to_bind_later())
+        .into_iter()
+        .find(|(listener, ..)| listener.contains("type: anytls"))
+        .unwrap();
+    let rig = Rig::new();
+    rig.apply(&format!(
+        "proxies:\n  - {client}\nlisteners:\n  - {listener}\nrules:\n  - IN-NAME,in,DIRECT\n  - MATCH,out\n"
+    ))
+    .await
+    .unwrap();
+    rig.engine.start_listeners().await;
+    let mut stream = echoed(&rig, tcp)
+        .await
+        .unwrap_or_else(|err| panic!("before the release: {err}\n{}", flows(&rig)));
+
+    rig.engine.release_memory();
+    round_trip(&mut stream).await;
     rig.engine.shutdown().await;
 }
 
@@ -1563,10 +1597,12 @@ async fn ech_listeners_serve_concord_clients_with_retry_vision_and_mtls() {
             [Some("alice"); 2],
         ),
     ];
+    // A retry list is taken only from a server verified for the public name, skip or not.
+    let trust = format!("tls:\n  custom-certifactes: [{cert_pem:?}]\n");
     for (listener, client, users) in cases {
         timeout(
             Duration::from_secs(30),
-            serves_a_concord_client(&listener, &client, users, tcp, udp),
+            serves_in_a_profile(&trust, &listener, &client, users, tcp, udp),
         )
         .await
         .unwrap_or_else(|_| panic!("{listener}: timed out"));

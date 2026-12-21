@@ -1,4 +1,3 @@
-use std::fmt;
 use std::io;
 use std::sync::{Arc, Mutex};
 
@@ -10,7 +9,7 @@ use rustls_pki_types::ServerName;
 use crate::boring_backend::BoringConnector;
 use crate::client_auth::load_client_auth;
 use crate::conn::TlsConn;
-use crate::ech::{ByList, retry_list};
+use crate::ech::{Adopted, ByList, EchFailure, redial_once, retry_list};
 use crate::error::relabel;
 use crate::fingerprints::ClientFingerprint;
 use crate::policy::CertPolicy;
@@ -61,32 +60,14 @@ pub struct TlsConnector {
 }
 
 /// What a connector with an `ECHConfigList` needs to be rebuilt with the list a server answers
-/// a rejection with, and the connector built from the last such answer; a rejection of that
-/// one replaces it, as each sing-box rejection replaces the list. A looked-up list is
-/// built into its own connector (`ByList`), so a changed lookup answer drops the retry list
-/// with it; a configured list keeps it until the node is rebuilt.
+/// a rejection with, and the connector so built. A looked-up list is built into its own
+/// connector (`ByList`), so a changed lookup answer drops the adopted list with it; a configured
+/// list keeps it until the node is rebuilt.
 #[derive(Default)]
 struct EchRetry {
     source: Option<Box<(TlsOptions, Arc<TrustStore>)>>,
-    adopted: Mutex<Option<Arc<TlsConnector>>>,
+    adopted: Adopted<TlsConnector>,
 }
-
-/// A rejected ECH offer whose answer is now this connector's list: the error to dial again on.
-struct Retrying(io::Error);
-
-impl fmt::Debug for Retrying {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.0, f)
-    }
-}
-
-impl fmt::Display for Retrying {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.0, f)
-    }
-}
-
-impl std::error::Error for Retrying {}
 
 /// A node with no `config` in its `ech-opts`: each handshake asks for the list, and the
 /// connector for it is built once per distinct answer.
@@ -124,7 +105,7 @@ impl TlsConnector {
                 .ech_config_list
                 .is_some()
                 .then(|| Box::new((options.clone(), trust.clone()))),
-            adopted: Mutex::new(None),
+            adopted: Adopted::default(),
         };
         let server_name = options.server_name.clone().filter(|name| !name.is_empty());
 
@@ -281,7 +262,9 @@ impl TlsConnector {
     /// server name; an IP literal sends no SNI and is checked against the
     /// certificate's IP addresses.
     pub async fn connect(&self, io: BoxStream, sni_fallback: &str) -> io::Result<TlsConn> {
-        self.connect_as(io, sni_fallback, Reads::Aligned).await
+        self.connect_as(io, sni_fallback, Reads::Aligned)
+            .await
+            .map_err(EchFailure::into_error)
     }
 
     /// Like `connect`, for a caller that never takes the transport back: the
@@ -291,7 +274,9 @@ impl TlsConnector {
         io: BoxStream,
         sni_fallback: &str,
     ) -> io::Result<TlsConn> {
-        self.connect_as(io, sni_fallback, Reads::Buffered).await
+        self.connect_as(io, sni_fallback, Reads::Buffered)
+            .await
+            .map_err(EchFailure::into_error)
     }
 
     /// Dials a transport connection and secures it. A server that rejects ECH and answers with a
@@ -327,7 +312,8 @@ impl TlsConnector {
     ) -> io::Result<(TlsConn, [u8; 32])> {
         let (conn, exporter) = self
             .connect_as_exporter(io, sni_fallback, Reads::Exporter)
-            .await?;
+            .await
+            .map_err(EchFailure::into_error)?;
         let exporter = exporter.ok_or_else(|| io::Error::other("tls: exporter missing"))?;
         Ok((conn, exporter))
     }
@@ -342,21 +328,20 @@ impl TlsConnector {
         D: FnMut() -> F,
         F: Future<Output = io::Result<BoxStream>>,
     {
-        let mut retried = false;
-        loop {
-            match self.connect_as(dial().await?, sni_fallback, reads).await {
-                Err(err) if !retried && is_retrying(&err) => retried = true,
-                result => return result,
-            }
-        }
+        redial_once((), |()| {
+            let io = dial();
+            async move { self.connect_as(io.await?, sni_fallback, reads).await }
+        })
+        .await
     }
 
+    /// A rejection answered with a list is adopted for the next attempt, which reads it back.
     async fn connect_as(
         &self,
         io: BoxStream,
         sni_fallback: &str,
         reads: Reads,
-    ) -> io::Result<TlsConn> {
+    ) -> Result<TlsConn, EchFailure<()>> {
         self.connect_as_exporter(io, sni_fallback, reads)
             .await
             .map(|(conn, _)| conn)
@@ -367,8 +352,8 @@ impl TlsConnector {
         io: BoxStream,
         sni_fallback: &str,
         reads: Reads,
-    ) -> io::Result<(TlsConn, Option<[u8; 32]>)> {
-        let name = self.resolve_name(sni_fallback)?;
+    ) -> Result<(TlsConn, Option<[u8; 32]>), EchFailure<()>> {
+        let name = self.resolve_name(sni_fallback).map_err(io::Error::from)?;
         if let Some(lazy) = &self.ech {
             let inner = lazy
                 .built
@@ -393,8 +378,8 @@ impl TlsConnector {
         io: BoxStream,
         name: ServerName<'static>,
         reads: Reads,
-    ) -> io::Result<(TlsConn, Option<[u8; 32]>)> {
-        let adopted = lock(&self.retry.adopted).clone();
+    ) -> Result<(TlsConn, Option<[u8; 32]>), EchFailure<()>> {
+        let adopted = self.retry.adopted.get();
         let connector = adopted.as_deref().unwrap_or(self);
         connector
             .connect_engine(io, name, reads)
@@ -402,25 +387,23 @@ impl TlsConnector {
             .map_err(|err| self.adopt_retry_list(err))
     }
 
-    fn adopt_retry_list(&self, err: io::Error) -> io::Error {
+    fn adopt_retry_list(&self, err: io::Error) -> EchFailure<()> {
         let Some(source) = &self.retry.source else {
-            return err;
-        };
-        let Some(list) = retry_list(&err) else {
-            return err;
+            return EchFailure::Error(err);
         };
         let (options, trust) = source.as_ref();
-        let options = TlsOptions {
-            ech_config_list: Some(list),
-            ..options.clone()
-        };
-        match Self::fixed(options, trust.clone()) {
-            Ok(mut connector) => {
-                connector.retry = EchRetry::default();
-                *lock(&self.retry.adopted) = Some(Arc::new(connector));
-                io::Error::new(err.kind(), Retrying(err))
-            }
-            Err(_) => err,
+        let adopted = self.retry.adopted.adopt(retry_list(&err), |list| {
+            let options = TlsOptions {
+                ech_config_list: Some(list),
+                ..options.clone()
+            };
+            let mut connector = Self::fixed(options, trust.clone())?;
+            connector.retry = EchRetry::default();
+            Ok(Arc::new(connector))
+        });
+        match adopted {
+            Some(_) => EchFailure::Rejected((), err),
+            None => EchFailure::Error(err),
         }
     }
 
@@ -467,10 +450,6 @@ impl TlsConnector {
         }
         Ok((conn, exporter))
     }
-}
-
-fn is_retrying(err: &io::Error) -> bool {
-    err.get_ref().is_some_and(|source| source.is::<Retrying>())
 }
 
 /// A verified TLS 1.3 handshake with a caller-chosen session id that returns the raw transport.

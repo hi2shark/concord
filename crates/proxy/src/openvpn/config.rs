@@ -41,6 +41,7 @@ pub(super) struct Config {
     pub(super) mtu: usize,
     pub(super) congestion: Congestion,
     pub(super) dns: Vec<DnsServer>,
+    pub(super) tcp_buffers: Option<crate::stack::TcpBufferCeilings>,
 }
 
 fn invalid(message: String) -> BuildError {
@@ -156,7 +157,10 @@ fn seconds(secs: u64) -> Option<Duration> {
 }
 
 impl Config {
-    pub(super) fn new(opts: &OpenVpnOpts) -> Result<Config, BuildError> {
+    pub(super) fn new(
+        opts: &OpenVpnOpts,
+        tcp_buffers: Option<crate::stack::TcpBufferCeilings>,
+    ) -> Result<Config, BuildError> {
         let digest = Digest::parse(&opts.auth)
             .ok_or_else(|| invalid(format!("unsupported openvpn auth {:?}", opts.auth)))?;
         let data_ciphers: Vec<String> = opts
@@ -175,6 +179,7 @@ impl Config {
             value => usize::try_from(value).unwrap_or(DEFAULT_MTU),
         };
         Ok(Config {
+            tcp_buffers,
             server: Address::new(&opts.server, opts.port),
             tcp: opts.tcp,
             tls: super::tls::config(&opts.ca, &opts.cert, &opts.key)?,

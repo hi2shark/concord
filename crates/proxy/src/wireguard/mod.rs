@@ -190,11 +190,15 @@ pub(crate) fn build(
     opts: &WireGuardOpts,
     ctx: &BuildCtx,
 ) -> Result<Arc<dyn Outbound>, BuildError> {
-    Ok(Arc::new(construct(def, opts, ctx.tasks.clone())?))
+    Ok(Arc::new(construct(def, opts, ctx)?))
 }
 
-fn construct(def: &ProxyDef, opts: &WireGuardOpts, tasks: Tasks) -> Result<WireGuard, BuildError> {
-    let config = config::parse(opts)?;
+fn construct(
+    def: &ProxyDef,
+    opts: &WireGuardOpts,
+    ctx: &BuildCtx,
+) -> Result<WireGuard, BuildError> {
+    let config = config::parse(opts, ctx.tcp_buffers)?;
     let first = config
         .peers
         .first()
@@ -213,7 +217,7 @@ fn construct(def: &ProxyDef, opts: &WireGuardOpts, tasks: Tasks) -> Result<WireG
             egress,
             config,
             slot: SessionSlot::default(),
-            tasks,
+            tasks: ctx.tasks.clone(),
         }),
     })
 }

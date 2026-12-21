@@ -109,6 +109,17 @@
       }
     },
     {
+      "name": "config.compose",
+      "kind": "unary",
+      "exec": "serial",
+      "params": {
+        "$ref": "#/$defs/ConfigComposeParams"
+      },
+      "result": {
+        "$ref": "#/$defs/ConfigApplyResult"
+      }
+    },
+    {
       "name": "config.patch",
       "kind": "unary",
       "exec": "serial",
@@ -153,17 +164,6 @@
       }
     },
     {
-      "name": "config.read",
-      "kind": "unary",
-      "exec": "concurrent",
-      "params": {
-        "$ref": "#/$defs/ConfigReadParams"
-      },
-      "result": {
-        "$ref": "#/$defs/ConfigReadResult"
-      }
-    },
-    {
       "name": "profile.inspect",
       "kind": "unary",
       "exec": "concurrent",
@@ -175,25 +175,14 @@
       }
     },
     {
-      "name": "profile.outbounds",
+      "name": "profile.preview",
       "kind": "unary",
       "exec": "concurrent",
       "params": {
-        "$ref": "#/$defs/ProfileParams"
+        "$ref": "#/$defs/ProfilePreviewParams"
       },
       "result": {
-        "$ref": "#/$defs/ProfileOutbounds"
-      }
-    },
-    {
-      "name": "profile.build",
-      "kind": "unary",
-      "exec": "concurrent",
-      "params": {
-        "$ref": "#/$defs/ProfileBuildParams"
-      },
-      "result": {
-        "$ref": "#/$defs/TextResult"
+        "$ref": "#/$defs/ProfilePreview"
       }
     },
     {
@@ -2038,71 +2027,209 @@
     "ConfigApplyParams": {
       "type": "object",
       "properties": {
-        "profile": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ProfileRef"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Absent applies the `config.yaml` already in the home directory."
-        },
-        "overlay": {
-          "description": "The profile gives only `proxies`, `proxy-groups`, `sub-rules` and `rules`; every other\nkey, the listeners included, comes from here. Rules listed here go before the profile's."
-        },
-        "selection": {
-          "type": "object",
-          "additionalProperties": {
-            "type": "string"
-          },
-          "default": {}
-        },
-        "options": {
-          "$ref": "#/$defs/Options",
-          "default": {
-            "testUrl": "",
-            "skipCertVerify": false,
-            "delayTestTimeout": 0,
-            "mitmCapture": false
-          }
-        },
-        "host": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/HostSettings"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Applied with the profile, so a core a host started without patching it holds them\nfrom its first connection on. Absent keeps what is in force, as a patch does."
-        },
-        "tailscaleInbound": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/TailscaleInbound"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "The ports tailnet peers may reach on this device's loopback, whole: absent opens\nnone. A core a host drives takes them from here only, never from the profile."
-        }
-      }
-    },
-    "ProfileRef": {
-      "type": "object",
-      "properties": {
-        "path": {
-          "type": "string"
+        "source": {
+          "$ref": "#/$defs/ApplySource",
+          "description": "Where the profile comes from, with what that source takes besides."
         }
       },
       "required": [
-        "path"
+        "source"
+      ]
+    },
+    "ApplySource": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "whole": {
+              "description": "What an apply of a host's own profile takes besides the profile.",
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "selection": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "default": {}
+                },
+                "options": {
+                  "$ref": "#/$defs/Options",
+                  "default": {
+                    "testUrl": "",
+                    "skipCertVerify": false,
+                    "delayTestTimeout": 0,
+                    "mitmCapture": false
+                  }
+                },
+                "host": {
+                  "description": "Applied with the profile, so a core a host started without patching it holds them\nfrom its first connection on. Absent keeps what is in force, as a patch does.",
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/HostSettings"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "tailscaleInbound": {
+                  "description": "The ports tailnet peers may reach on this device's loopback, whole: absent opens\nnone. A core a host drives takes them from here only, never from the profile.",
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/TailscaleInbound"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          },
+          "required": [
+            "whole"
+          ],
+          "additionalProperties": false,
+          "description": "A file that is the whole profile, inside the home directory for a core running elevated.\nOne that does not load leaves the built-in default, reported as rejected."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "compose": {
+              "description": "What an apply of a host's own profile takes besides the profile.",
+              "type": "object",
+              "properties": {
+                "compose": true,
+                "selection": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "default": {}
+                },
+                "options": {
+                  "$ref": "#/$defs/Options",
+                  "default": {
+                    "testUrl": "",
+                    "skipCertVerify": false,
+                    "delayTestTimeout": 0,
+                    "mitmCapture": false
+                  }
+                },
+                "host": {
+                  "description": "Applied with the profile, so a core a host started without patching it holds them\nfrom its first connection on. Absent keeps what is in force, as a patch does.",
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/HostSettings"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "tailscaleInbound": {
+                  "description": "The ports tailnet peers may reach on this device's loopback, whole: absent opens\nnone. A core a host drives takes them from here only, never from the profile.",
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/TailscaleInbound"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "compose"
+              ]
+            }
+          },
+          "required": [
+            "compose"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "fallback": {
+              "description": "What an apply of a host's own profile takes besides the profile.",
+              "type": "object",
+              "properties": {
+                "reason": {
+                  "type": "string"
+                },
+                "selection": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "default": {}
+                },
+                "options": {
+                  "$ref": "#/$defs/Options",
+                  "default": {
+                    "testUrl": "",
+                    "skipCertVerify": false,
+                    "delayTestTimeout": 0,
+                    "mitmCapture": false
+                  }
+                },
+                "host": {
+                  "description": "Applied with the profile, so a core a host started without patching it holds them\nfrom its first connection on. Absent keeps what is in force, as a patch does.",
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/HostSettings"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "tailscaleInbound": {
+                  "description": "The ports tailnet peers may reach on this device's loopback, whole: absent opens\nnone. A core a host drives takes them from here only, never from the profile.",
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/TailscaleInbound"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "reason"
+              ]
+            }
+          },
+          "required": [
+            "fallback"
+          ],
+          "additionalProperties": false,
+          "description": "The built-in default, for a profile the host could not make; `reason` says why."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "replay": {
+              "$ref": "#/$defs/ReplaySource"
+            }
+          },
+          "required": [
+            "replay"
+          ],
+          "additionalProperties": false,
+          "description": "What the last apply saved in the home directory, as it was accepted."
+        }
       ],
-      "description": "A file inside the core's home directory."
+      "description": "Where `config.apply` takes its profile. Every source but `replay` takes an [`ApplySetup`]\nbeside its own fields; `replay` takes only what it names, as it applies what the last apply\nsaved."
     },
     "Options": {
       "type": "object",
@@ -2244,6 +2371,102 @@
       },
       "description": "Ports of the node's own tailnet addresses, each leading to the same port of loopback."
     },
+    "ReplaySource": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "platform": {
+          "$ref": "#/$defs/PlatformInput",
+          "default": {}
+        },
+        "legacy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LegacySetup"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "description": "A replay: what the home's saved apply holds, with the platform's input at this start. A\nhome with no saved apply answers `conflict` `accepted_absent`, one whose saved apply cannot\nbe read `accepted_damaged`; in both, `legacy` with the home's `config.yaml` runs instead."
+    },
+    "PlatformInput": {
+      "type": "object",
+      "properties": {
+        "secret": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hostCredential": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mitmTrustedCa": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "As `Options.mitmTrustedCa`."
+        },
+        "externalController": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Where the controller listens and which origins may call it, for a host that has\nsaved nothing yet and starts from its legacy setup; a saved apply keeps its own."
+        },
+        "externalControllerCors": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ControllerCorsPatch"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "description": "What a replay takes from the platform at this start. Nothing here is saved: an absent or\nempty value leaves the controller closed, the loopback credential cleared and no CA\ntrusted, whatever an earlier apply or replay gave."
+    },
+    "LegacySetup": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "selection": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
+        "options": {
+          "$ref": "#/$defs/Options",
+          "default": {
+            "testUrl": "",
+            "skipCertVerify": false,
+            "delayTestTimeout": 0,
+            "mitmCapture": false
+          }
+        },
+        "tailscaleInbound": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TailscaleInbound"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "description": "The parameters a host kept for `config.yaml` before applies were saved; a replay runs them\nwith that file only while the home holds no saved apply. Credentials are not among them: the\nreplay's `platform` gives those."
+    },
     "ConfigApplyResult": {
       "type": "object",
       "properties": {
@@ -2252,11 +2475,111 @@
           "items": {
             "$ref": "#/$defs/Warning"
           }
+        },
+        "compose": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ComposeReport"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "digest": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The SHA-256 of the profile a host's apply saved."
         }
       },
       "required": [
         "warnings"
       ]
+    },
+    "ComposeReport": {
+      "type": "object",
+      "properties": {
+        "inbounds": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Inbounds suppressed after the script whose settings the patch did not replace or delete."
+        },
+        "removed": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "hostEffects": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "unresolved": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "inbounds",
+        "removed",
+        "hostEffects",
+        "unresolved"
+      ]
+    },
+    "ConfigComposeParams": {
+      "type": "object",
+      "properties": {
+        "compose": true,
+        "selection": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
+        "options": {
+          "$ref": "#/$defs/Options",
+          "default": {
+            "testUrl": "",
+            "skipCertVerify": false,
+            "delayTestTimeout": 0,
+            "mitmCapture": false
+          }
+        },
+        "host": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HostSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Applied with the profile, so a core a host started without patching it holds them\nfrom its first connection on. Absent keeps what is in force, as a patch does."
+        },
+        "tailscaleInbound": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TailscaleInbound"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The ports tailnet peers may reach on this device's loopback, whole: absent opens\nnone. A core a host drives takes them from here only, never from the profile."
+        }
+      },
+      "required": [
+        "compose"
+      ],
+      "description": "What an apply of a host's own profile takes besides the profile."
     },
     "ConfigPatchParams": {
       "type": "object",
@@ -2721,6 +3044,18 @@
         "profile"
       ]
     },
+    "ProfileRef": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "description": "A file inside the core's home directory."
+    },
     "ConfigValidateResult": {
       "type": "object",
       "properties": {
@@ -2842,44 +3177,6 @@
         }
       }
     },
-    "ConfigReadParams": {
-      "type": "object",
-      "properties": {
-        "profile": {
-          "$ref": "#/$defs/ProfileRef"
-        },
-        "output": {
-          "$ref": "#/$defs/Output",
-          "default": {
-            "inline": true
-          }
-        }
-      },
-      "required": [
-        "profile"
-      ]
-    },
-    "ConfigReadResult": {
-      "type": "object",
-      "properties": {
-        "config": true,
-        "file": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "size": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint64",
-          "minimum": 0,
-          "description": "Bytes written, for a file output."
-        }
-      }
-    },
     "ProfileParams": {
       "type": "object",
       "properties": {
@@ -2929,7 +3226,27 @@
         "rules"
       ]
     },
-    "ProfileOutbounds": {
+    "ProfilePreviewParams": {
+      "type": "object",
+      "properties": {
+        "compose": true,
+        "sections": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "document": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "compose"
+      ]
+    },
+    "ProfilePreview": {
       "type": "object",
       "properties": {
         "proxies": {
@@ -2943,11 +3260,48 @@
           "items": {
             "$ref": "#/$defs/OutboundRef"
           }
+        },
+        "rules": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "matchRules": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "sections": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/SectionPreview"
+          }
+        },
+        "report": {
+          "$ref": "#/$defs/ComposeReport"
+        },
+        "document": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "digest": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The `digest` an apply would answer; it covers the profile's text only."
         }
       },
       "required": [
         "proxies",
-        "proxyGroups"
+        "proxyGroups",
+        "rules",
+        "matchRules",
+        "sections",
+        "report"
       ]
     },
     "OutboundRef": {
@@ -2965,24 +3319,21 @@
         "type"
       ]
     },
-    "ProfileBuildParams": {
+    "SectionPreview": {
       "type": "object",
       "properties": {
-        "profile": {
-          "$ref": "#/$defs/ProfileRef"
-        },
-        "overlay": true,
-        "output": {
-          "$ref": "#/$defs/Output",
-          "default": {
-            "inline": true
-          }
+        "value": true,
+        "error": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Issue"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
-      },
-      "required": [
-        "profile",
-        "overlay"
-      ]
+      }
     },
     "ClearEffectParams": {
       "type": "object",

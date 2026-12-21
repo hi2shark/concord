@@ -1,6 +1,6 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -16,7 +16,7 @@ use concord_quic::{
     Hop, Inbox, ObfsSpec, QuicConn, SessionSocket, SocketOpener, SwitchFactory, TrackedRuntime,
     Transport, close_on_stop, io_error, wrap_socket,
 };
-use concord_tls::{QuicTls, TlsOptions, TrustStore};
+use concord_tls::{EchFailure, QuicOffer, QuicTls, TlsOptions, TrustStore, redial_once};
 use concord_transport::DialScope;
 
 use crate::ctx::{BuildCtx, BuildError};
@@ -87,9 +87,25 @@ fn client_endpoint_config() -> EndpointConfig {
 
 pub(crate) enum Crypto {
     Rustls(Arc<rustls::ClientConfig>),
-    /// The config follows the ECH record looked up through the active per-dial [`DialScope`].
-    EchLookup(Arc<QuicTls>),
+    /// A looked-up list is asked for through the active per-dial [`DialScope`].
+    Ech(Arc<QuicTls>),
     Custom(Arc<dyn quinn::crypto::ClientConfig>),
+}
+
+/// What one handshake runs its TLS with.
+enum Offer {
+    Plain(Arc<dyn quinn::crypto::ClientConfig>),
+    Ech(QuicOffer, Arc<rustls::ClientConfig>),
+}
+
+fn handshake_deadline(cx: &DialCx<'_>) -> tokio::time::Instant {
+    tokio::time::Instant::now() + cx.remaining().unwrap_or(HANDSHAKE_IDLE)
+}
+
+async fn within<F: Future>(until: tokio::time::Instant, work: F) -> io::Result<F::Output> {
+    tokio::time::timeout_at(until, work)
+        .await
+        .map_err(|_| io::ErrorKind::TimedOut.into())
 }
 
 pub(crate) enum LinkTransport {
@@ -139,10 +155,8 @@ pub(crate) fn quic_crypto(
     trust: Arc<TrustStore>,
     alpn: &[&str],
 ) -> Result<Crypto, BuildError> {
-    if options.ech_lookup.is_some() && options.ech_config_list.is_none() {
-        return Ok(Crypto::EchLookup(Arc::new(QuicTls::new(
-            options, trust, alpn,
-        )?)));
+    if options.ech_lookup.is_some() || options.ech_config_list.is_some() {
+        return Ok(Crypto::Ech(Arc::new(QuicTls::new(options, trust, alpn)?)));
     }
     Ok(Crypto::Rustls(concord_tls::quic_client_config(
         options, trust, alpn,
@@ -181,23 +195,8 @@ pub(crate) fn node_crypto(
     Ok((server_name, crypto))
 }
 
-pub(crate) fn client_config(
-    crypto: &Crypto,
-    transport: &Arc<quinn::TransportConfig>,
-) -> Result<quinn::ClientConfig, BuildError> {
-    let crypto: Arc<dyn quinn::crypto::ClientConfig> = match crypto {
-        Crypto::Rustls(tls) => Arc::new(
-            QuicClientConfig::try_from(tls.clone())
-                .map_err(|err| BuildError::invalid(format!("quic tls: {err}")))?,
-        ),
-        Crypto::Custom(custom) => custom.clone(),
-        Crypto::EchLookup(..) => {
-            return Err(BuildError::invalid("the ECH lookup has not run"));
-        }
-    };
-    let mut config = quinn::ClientConfig::new(crypto);
-    config.transport_config(transport.clone());
-    Ok(config)
+fn rustls_crypto(tls: Arc<rustls::ClientConfig>) -> io::Result<QuicClientConfig> {
+    QuicClientConfig::try_from(tls).map_err(|err| io::Error::other(format!("quic tls: {err}")))
 }
 
 fn bind_udp_socket(
@@ -242,6 +241,25 @@ impl QuicLink {
         remote
     }
 
+    async fn offer(&self, cx: &DialCx<'_>, remote: SocketAddr) -> io::Result<Offer> {
+        Ok(match &self.crypto {
+            Crypto::Rustls(tls) => Offer::Plain(Arc::new(rustls_crypto(tls.clone())?)),
+            Crypto::Custom(custom) => Offer::Plain(custom.clone()),
+            Crypto::Ech(tls) => {
+                let scope = DialScope::from_cx(cx);
+                let offer = scope.scoped(tls.offer(&self.name_for(remote))).await?;
+                let config = offer.config();
+                Offer::Ech(offer, config)
+            }
+        })
+    }
+
+    fn name_for(&self, remote: SocketAddr) -> String {
+        self.server_name
+            .clone()
+            .unwrap_or_else(|| remote.ip().to_string())
+    }
+
     async fn connect_to(
         &self,
         cx: &DialCx<'_>,
@@ -249,8 +267,25 @@ impl QuicLink {
         endpoint: EndpointConfig,
     ) -> io::Result<QuicConn> {
         let remote = self.first_port(remote);
-        let (raw, opener) = self.open_socket(cx, remote).await?;
-        self.handshake(cx, raw, opener, remote, endpoint).await
+        let mut opened = Some(self.open_socket(cx, remote).await?);
+        let offer = self.offer(cx, remote).await?;
+        let until = handshake_deadline(cx);
+        redial_once(offer, |offer| {
+            let socket = opened.take();
+            let endpoint = endpoint.clone();
+            async move {
+                within(until, async {
+                    let (raw, opener) = match socket {
+                        Some(socket) => socket,
+                        None => self.open_socket(cx, remote).await?,
+                    };
+                    self.handshake(cx, raw, opener, remote, endpoint, offer)
+                        .await
+                })
+                .await?
+            }
+        })
+        .await
     }
 
     /// Dials the server's first address and completes the QUIC handshake, as mihomo's
@@ -304,8 +339,12 @@ impl QuicLink {
         remote: SocketAddr,
     ) -> io::Result<QuicConn> {
         let raw = TokioRuntime.wrap_udp_socket(socket)?;
-        self.handshake(cx, raw, None, remote, client_endpoint_config())
-            .await
+        let offer = self.offer(cx, remote).await?;
+        let until = handshake_deadline(cx);
+        let handshake = self.handshake(cx, raw, None, remote, client_endpoint_config(), offer);
+        within(until, handshake)
+            .await?
+            .map_err(EchFailure::into_error)
     }
 
     fn wrap_socket(&self, raw: Arc<dyn AsyncUdpSocket>) -> io::Result<Arc<dyn AsyncUdpSocket>> {
@@ -322,7 +361,8 @@ impl QuicLink {
         opener: Option<SocketOpener>,
         remote: SocketAddr,
         endpoint_config: EndpointConfig,
-    ) -> io::Result<QuicConn> {
+        offer: Offer,
+    ) -> Result<QuicConn, EchFailure<Offer>> {
         let raw = self.wrap_socket(raw)?;
         let socket = wrap_socket(
             raw,
@@ -338,29 +378,39 @@ impl QuicLink {
             socket,
             Arc::new(TrackedRuntime(self.tasks.clone())),
         )?;
-        let name = self
-            .server_name
-            .clone()
-            .unwrap_or_else(|| remote.ip().to_string());
-        let looked_up;
-        let crypto = match &self.crypto {
-            Crypto::EchLookup(tls) => {
-                let scope = DialScope::from_cx(cx);
-                looked_up = Crypto::Rustls(scope.scoped(tls.config(&name)).await?);
-                &looked_up
+        let name = self.name_for(remote);
+        let (crypto, rejection) = match &offer {
+            Offer::Plain(crypto) => (crypto.clone(), None),
+            Offer::Ech(_, config) => {
+                let mut crypto = rustls_crypto(config.clone())?;
+                let slot = Arc::new(OnceLock::new());
+                let seen = slot.clone();
+                crypto.on_handshake_error(move |err| {
+                    let _ = seen.set(err.clone());
+                });
+                let crypto: Arc<dyn quinn::crypto::ClientConfig> = Arc::new(crypto);
+                (crypto, Some(slot))
             }
-            other => other,
         };
         let (transport, controllers) = self.transport.build();
-        let config = client_config(crypto, &transport).map_err(io::Error::other)?;
+        let mut config = quinn::ClientConfig::new(crypto);
+        config.transport_config(transport);
         let connecting = endpoint
             .connect_with(config, remote, &name)
             .map_err(io_error)?;
-        let handshake = async { connecting.await.map_err(io_error) };
-        let left = cx.remaining().unwrap_or(HANDSHAKE_IDLE);
-        let conn = tokio::time::timeout(left, handshake)
-            .await
-            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+        let conn = match connecting.await {
+            Ok(conn) => conn,
+            Err(err) => {
+                let err = io_error(err);
+                if let Offer::Ech(offer, _) = offer
+                    && let Some(rejected) = rejection.as_ref().and_then(|slot| slot.get())
+                    && let Some(config) = offer.retry(rejected)
+                {
+                    return Err(EchFailure::Rejected(Offer::Ech(offer, config), err));
+                }
+                return Err(err.into());
+            }
+        };
         cx.mark(ConnStep::Tls);
         close_on_stop(&self.tasks, conn.clone());
         let mut quic = QuicConn::new(conn, endpoint, self.tasks.clone());
@@ -402,6 +452,9 @@ where
     }
     Err(io::Error::from(io::ErrorKind::NotConnected))
 }
+
+#[cfg(test)]
+mod ech_retry_tests;
 
 #[cfg(test)]
 #[allow(

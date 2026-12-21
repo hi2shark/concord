@@ -16,9 +16,7 @@ use std::time::Duration;
 use concord_common::Tasks;
 use concord_netstack::frag::Reassembler;
 use concord_netstack::wire::L4Checksum;
-use concord_netstack::{
-    MIN_FLOW_CAPACITY, POOL_LIMIT, POOL_LIMIT_MIN, StackConfig, TcpConfig, TcpStack,
-};
+use concord_netstack::{StackConfig, TcpConfig, TcpStack};
 use concord_platform::SparseBuf;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use tokio::time::Sleep;
@@ -30,7 +28,7 @@ use super::queues::Queues;
 use super::replies::ReplySources;
 use super::reply_packet::most_reply_slots;
 use super::stats::report;
-use super::udp::{TABLE_LIMIT, UdpTable};
+use super::udp::UdpTable;
 use super::{DnsConfig, FlowSink, StackOptions};
 use crate::device::{Device, MAX_BATCH};
 use tx::{BlockedFrame, DeviceEgress, PoolEgress};
@@ -48,13 +46,17 @@ fn tx_pool_slots(mtu: usize) -> usize {
     MAX_BATCH.max(most_reply_slots(mtu))
 }
 
-fn udp_table_limit(queue: &QueueRole) -> usize {
-    match queue {
-        QueueRole::Single => TABLE_LIMIT,
-        QueueRole::Multi { index, queues } => {
-            let count = queues.len().max(1);
-            (TABLE_LIMIT / count + usize::from(*index < TABLE_LIMIT % count)).max(1)
+fn stack_config(options: &StackOptions, mtu: usize, budget: QueueBudget) -> StackConfig {
+    StackConfig {
+        tcp: TcpConfig {
+            mtu,
+            congestion: options.congestion,
+            ..TcpConfig::default()
         }
+        .within(options.limits.tcp_buffers),
+        max_connections: budget.tcp_flows,
+        pool_limit: budget.pool_chunks,
+        ..StackConfig::default()
     }
 }
 
@@ -106,20 +108,18 @@ pub(super) async fn run_prepared<D: Device>(
         let Some(dev) = devs.into_iter().next() else {
             return Ok(());
         };
-        return run_queue(options, dev, sink, stop, QueueRole::Single).await;
+        let budget = QueueBudget::split(&options.limits, 1)?.remove(0);
+        return run_queue(options, budget, dev, sink, stop, QueueRole::Single).await;
     }
+    let budgets = QueueBudget::split(&options.limits, count)?;
     let queues = Arc::new(Queues::new(count));
     let stop = stop.child_token();
     let _cancel = stop.clone().drop_guard();
     let mut running = FuturesUnordered::new();
-    for (index, dev) in devs.into_iter().enumerate() {
-        let options = StackOptions {
-            max_tcp_flows: (options.max_tcp_flows / count)
-                .max(MIN_FLOW_CAPACITY.min(options.max_tcp_flows)),
-            ..options.clone()
-        };
+    for (index, (dev, budget)) in devs.into_iter().zip(budgets).enumerate() {
         running.push(options.tasks.clone().spawn_returning(run_queue(
-            options,
+            options.clone(),
+            budget,
             dev,
             Arc::clone(&sink),
             stop.clone(),
@@ -145,6 +145,7 @@ pub(super) async fn run_prepared<D: Device>(
 
 async fn run_queue<D: Device>(
     options: StackOptions,
+    budget: QueueBudget,
     prepared: Prepared<D>,
     sink: Arc<dyn FlowSink>,
     stop: CancellationToken,
@@ -154,7 +155,7 @@ async fn run_queue<D: Device>(
     let stop = stop.child_token();
     let cancelled = stop.clone();
     let work = move || async move {
-        let driver = Driver::new(options, dev, sink, queue);
+        let driver = Driver::new(options, budget, dev, sink, queue);
         drive(driver, stop, ready).await
     };
     let _cancel = cancelled.drop_guard();
@@ -284,7 +285,13 @@ impl<D: Device> Drop for Driver<D> {
 }
 
 impl<D: Device> Driver<D> {
-    fn new(options: StackOptions, dev: D, sink: Arc<dyn FlowSink>, queue: QueueRole) -> Self {
+    fn new(
+        options: StackOptions,
+        budget: QueueBudget,
+        dev: D,
+        sink: Arc<dyn FlowSink>,
+        queue: QueueRole,
+    ) -> Self {
         let mtu = options.mtu.clamp(576, 65_535);
         let device_batch = D::BATCH.clamp(1, MAX_BATCH);
         let rx_stride = if device_batch == 1 { RX_BUFFER } else { mtu };
@@ -298,32 +305,23 @@ impl<D: Device> Driver<D> {
         let pool = TxPool::new(slots, mtu, Arc::clone(&stats));
         let pool = Arc::new(pool.with_offload(checksum, segment_limit));
         let udp_timeout = i64::try_from(options.udp_timeout.as_micros()).unwrap_or(i64::MAX);
-        let pool_limit = match &queue {
-            QueueRole::Single => POOL_LIMIT,
-            QueueRole::Multi { queues, .. } => (POOL_LIMIT / queues.len()).max(POOL_LIMIT_MIN),
-        };
-        let mut tcp = TcpStack::new(StackConfig {
-            tcp: TcpConfig {
-                mtu,
-                congestion: options.congestion,
-                ..TcpConfig::default()
-            },
-            max_connections: options.max_tcp_flows,
-            pool_limit,
-            ..StackConfig::default()
-        })
-        .with_socket_owner(dev.socket_owner());
+        let mut tcp = TcpStack::new(stack_config(&options, mtu, budget))
+            .with_socket_owner(dev.socket_owner());
         if let QueueRole::Multi { index, queues } = &queue {
             tcp.set_flow_owner(queues.flow_owner(*index));
         }
         let mut replies = ReplySources::new(Arc::clone(&pool), mtu, Arc::clone(&stats));
         replies.watch_with(dev.socket_watcher());
-        let udp_limit = udp_table_limit(&queue);
         Driver {
             dev,
             tcp,
-            udp: UdpTable::new(udp_timeout, Arc::clone(&pool), replies.queue(), mtu)
-                .with_limit(udp_limit),
+            udp: UdpTable::new(
+                udp_timeout,
+                Arc::clone(&pool),
+                replies.queue(),
+                mtu,
+                budget.udp_flows,
+            ),
             replies,
             pool,
             sink,
@@ -457,13 +455,23 @@ impl<D: Device> Driver<D> {
     }
 }
 
+mod budget;
+use budget::QueueBudget;
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "test setup and assertions")]
 mod owner_tests {
+    use std::num::{NonZeroU32, NonZeroUsize};
     use std::sync::atomic::{AtomicU8, Ordering};
 
     use super::*;
     use tokio::io::AsyncReadExt;
+
+    fn whole() -> QueueBudget {
+        QueueBudget::split(&crate::StackLimits::default(), 1)
+            .unwrap()
+            .remove(0)
+    }
 
     struct Silent;
     impl Device for Silent {
@@ -519,6 +527,7 @@ mod owner_tests {
         let reads = Arc::new(AtomicU8::new(0));
         let driver = Driver::new(
             StackOptions::new(Tasks::current(Default::default(), Default::default())),
+            whole(),
             Reads(reads.clone()),
             Arc::new(Idle),
             QueueRole::Single,
@@ -574,6 +583,7 @@ mod owner_tests {
         let device = Starved::default();
         let driver = Driver::new(
             StackOptions::new(Tasks::current(Default::default(), Default::default())),
+            whole(),
             device.clone(),
             Arc::new(Idle),
             QueueRole::Single,
@@ -610,6 +620,7 @@ mod owner_tests {
 
         let mut driver = Driver::new(
             StackOptions::new(Tasks::current(Default::default(), Default::default())),
+            whole(),
             Starved::default(),
             Arc::new(Idle),
             QueueRole::Single,
@@ -653,7 +664,8 @@ mod owner_tests {
             if matches!(role, QueueRole::Multi { .. }) {
                 assert_eq!(queues.claim(key, 0), 0);
             }
-            let mut driver = Driver::new(options, Starved::default(), Arc::new(Idle), role);
+            let mut driver =
+                Driver::new(options, whole(), Starved::default(), Arc::new(Idle), role);
             driver.udp.reply_for(local);
             assert!(
                 !driver
@@ -718,6 +730,7 @@ mod owner_tests {
                     Default::default(),
                     Default::default(),
                 )),
+                whole(),
                 Writes(writable),
                 Arc::new(Idle),
                 QueueRole::Single,
@@ -782,6 +795,7 @@ mod owner_tests {
                 Default::default(),
                 Default::default(),
             )),
+            whole(),
             Partial(Default::default(), Default::default()),
             Arc::new(Idle),
             QueueRole::Single,
@@ -896,6 +910,7 @@ mod owner_tests {
                 Default::default(),
                 Default::default(),
             )),
+            whole(),
             WriteGate::default(),
             Arc::new(Idle),
             QueueRole::Single,
@@ -960,7 +975,7 @@ mod owner_tests {
             })),
             ..StackOptions::new(Tasks::current(tracker.clone(), CancellationToken::new()))
         };
-        let mut driver = Driver::new(options, Silent, Arc::new(Idle), QueueRole::Single);
+        let mut driver = Driver::new(options, whole(), Silent, Arc::new(Idle), QueueRole::Single);
         let mut occupied = Vec::new();
         driver.pool.take_up_to(&mut occupied, usize::MAX);
         let mut packet = [0; 128];
@@ -991,6 +1006,7 @@ mod owner_tests {
 
         let mut driver = Driver::new(
             StackOptions::new(Tasks::current(Default::default(), Default::default())),
+            whole(),
             Silent,
             Arc::new(Idle),
             QueueRole::Single,
@@ -1042,14 +1058,14 @@ mod owner_tests {
             })),
             ..StackOptions::new(Tasks::current(Default::default(), Default::default()))
         };
-        let mut driver = Driver::new(options, Silent, Arc::new(Idle), QueueRole::Single);
+        let mut driver = Driver::new(options, whole(), Silent, Arc::new(Idle), QueueRole::Single);
         driver.udp = UdpTable::new(
             1_000_000,
             Arc::clone(&driver.pool),
             Default::default(),
             1500,
-        )
-        .with_limit(1);
+            1,
+        );
         let session = "10.0.0.2:5000".parse().unwrap();
         let held = Arc::clone(driver.udp.reply_for(session));
         let mut packet = [0; 128];
@@ -1075,7 +1091,7 @@ mod owner_tests {
             Default::default(),
         ));
         options.broadcast = Some(dst);
-        let mut driver = Driver::new(options, Silent, Arc::new(Idle), QueueRole::Single);
+        let mut driver = Driver::new(options, whole(), Silent, Arc::new(Idle), QueueRole::Single);
         let mut frame = [0; 28];
         emit_ip(&mut frame, "10.0.0.1".parse().unwrap(), dst, 17, 8).unwrap();
         frame[6] = 0x20;
@@ -1107,6 +1123,7 @@ mod owner_tests {
                 Default::default(),
                 Default::default(),
             )),
+            whole(),
             Silent,
             Arc::new(Idle),
             QueueRole::Single,
@@ -1149,6 +1166,7 @@ mod owner_tests {
                 Default::default(),
                 Default::default(),
             )),
+            whole(),
             Starved::default(),
             Arc::new(Idle),
             QueueRole::Single,
@@ -1244,6 +1262,7 @@ mod owner_tests {
                         Default::default(),
                         Default::default(),
                     )),
+                    whole(),
                     device,
                     Arc::new(Idle),
                     QueueRole::Single,
@@ -1286,6 +1305,7 @@ mod owner_tests {
                 Default::default(),
                 Default::default(),
             )),
+            whole(),
             device,
             Arc::new(Idle),
             QueueRole::Single,
@@ -1322,6 +1342,7 @@ mod owner_tests {
                 Default::default(),
                 Default::default(),
             )),
+            whole(),
             device,
             Arc::new(Idle),
             QueueRole::Single,
@@ -1361,6 +1382,7 @@ mod owner_tests {
                 Default::default(),
                 Default::default(),
             )),
+            whole(),
             Busy::default(),
             Arc::new(Idle),
             QueueRole::Single,
@@ -1402,6 +1424,7 @@ mod owner_tests {
                 Default::default(),
                 Default::default(),
             )),
+            whole(),
             device,
             Arc::new(Idle),
             QueueRole::Single,
@@ -1423,6 +1446,7 @@ mod owner_tests {
                 Default::default(),
                 Default::default(),
             )),
+            whole(),
             Silent,
             Arc::new(Idle),
             QueueRole::Single,
@@ -1448,16 +1472,100 @@ mod owner_tests {
         assert_eq!(tx_pool_slots(1500), MAX_BATCH);
         assert_eq!(tx_pool_slots(9000), MAX_BATCH);
         assert_eq!(tx_pool_slots(576), 125);
-        let queues = Arc::new(Queues::new(6));
-        let sum: usize = (0..6)
-            .map(|index| {
-                udp_table_limit(&QueueRole::Multi {
-                    index,
-                    queues: Arc::clone(&queues),
-                })
-            })
-            .sum();
-        assert_eq!(sum, TABLE_LIMIT);
-        assert_eq!(udp_table_limit(&QueueRole::Single), TABLE_LIMIT);
+    }
+
+    #[test]
+    fn a_hosts_totals_are_divided_over_the_queues_without_growing() {
+        let limits = crate::StackLimits {
+            tcp_flows: NonZeroUsize::new(7),
+            udp_flows: NonZeroUsize::new(2),
+            pool_chunks: Some(9),
+            tcp_buffers: None,
+        };
+        let budget = |tcp_flows, udp_flows, pool_chunks| QueueBudget {
+            tcp_flows,
+            udp_flows,
+            pool_chunks,
+        };
+        assert_eq!(
+            QueueBudget::split(&limits, 2).unwrap(),
+            [budget(4, 1, 5), budget(3, 1, 4)]
+        );
+        assert_eq!(QueueBudget::split(&limits, 1).unwrap(), [budget(7, 2, 9)]);
+        let no_reuse = crate::StackLimits {
+            pool_chunks: Some(0),
+            ..limits
+        };
+        assert!(
+            QueueBudget::split(&no_reuse, 2)
+                .unwrap()
+                .iter()
+                .all(|queue| queue.pool_chunks == 0)
+        );
+    }
+
+    #[test]
+    fn a_flow_total_below_the_queue_count_is_refused() {
+        for (tcp_flows, udp_flows, named) in [
+            (NonZeroUsize::new(1), None, "TCP"),
+            (None, NonZeroUsize::new(2), "UDP"),
+        ] {
+            let limits = crate::StackLimits {
+                tcp_flows,
+                udp_flows,
+                ..Default::default()
+            };
+            let err = QueueBudget::split(&limits, 3).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert!(err.to_string().contains(named), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_stack_no_host_limited_keeps_its_own_values() {
+        let unset = crate::StackLimits::default();
+        let single = QueueBudget::split(&unset, 1).unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].tcp_flows, 16_384);
+        assert_eq!(single[0].udp_flows, 16_384);
+        assert_eq!(single[0].pool_chunks, 128);
+        let six = QueueBudget::split(&unset, 6).unwrap();
+        assert!(six.iter().all(|queue| queue.tcp_flows == 2730));
+        assert!(six.iter().all(|queue| queue.pool_chunks == 21));
+        assert_eq!(
+            six.iter().map(|queue| queue.udp_flows).sum::<usize>(),
+            16_384
+        );
+        let many = QueueBudget::split(&unset, 64).unwrap();
+        assert!(many.iter().all(|queue| queue.tcp_flows == 1024));
+        assert!(many.iter().all(|queue| queue.pool_chunks == 8));
+    }
+
+    #[tokio::test]
+    async fn the_stack_is_built_within_its_budget() {
+        let mut options = StackOptions::new(concord_common::Tasks::current(
+            Default::default(),
+            Default::default(),
+        ));
+        let config = stack_config(&options, 1500, whole());
+        assert_eq!(config.tcp.recv_buffer_max, 4 << 20);
+        assert_eq!(config.tcp.send_buffer_max, 2 << 20);
+        assert_eq!(config.max_connections, 16_384);
+        assert_eq!(config.pool_limit, 128);
+
+        options.limits.tcp_buffers = Some(crate::TcpBufferCeilings {
+            receive: NonZeroU32::new(256 << 10).unwrap(),
+            send: NonZeroU32::new(192 << 10).unwrap(),
+        });
+        let budget = QueueBudget {
+            tcp_flows: 3,
+            udp_flows: 2,
+            pool_chunks: 5,
+        };
+        let config = stack_config(&options, 1500, budget);
+        assert_eq!(config.tcp.recv_buffer_max, 256 << 10);
+        assert_eq!(config.tcp.send_buffer_max, 192 << 10);
+        assert_eq!(config.max_connections, 3);
+        assert_eq!(config.pool_limit, 5);
     }
 }

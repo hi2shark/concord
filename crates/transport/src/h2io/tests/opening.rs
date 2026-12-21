@@ -11,7 +11,7 @@ use tokio::time::{Instant, advance, timeout};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use super::super::{H2Body, ResponseCheck, client_builder, handshake_split};
+use super::super::{H2Body, ResponseCheck, client_builder_within, handshake_split};
 use super::direct_write::controlled_duplex;
 
 fn any_status() -> ResponseCheck {
@@ -100,7 +100,9 @@ async fn an_open_that_fails_reaches_a_write_half_held_up_by_the_transport() {
     for stop in [false, true] {
         let (client, far, control) = controlled_duplex(1 << 16);
         let mut resets = serve(far, false);
-        let (sender, conn) = handshake_split(&client_builder(), client).await.unwrap();
+        let (sender, conn) = handshake_split(&client_builder_within(None), client)
+            .await
+            .unwrap();
         tokio::spawn(conn);
         let mut sender = sender.ready().await.unwrap();
         let (response, send) = sender.send_request(http::Request::new(()), false).unwrap();

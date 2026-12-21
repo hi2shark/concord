@@ -174,11 +174,11 @@ async fn answer_local(
     guard: ActivityGuard,
     tasks: &concord_common::Tasks,
 ) -> Response<Body> {
-    let (home, path) = match body {
+    let (home, path, range) = match body {
         LocalBody::Bytes(bytes) => return local(cap, method, status, headers, full(bytes), guard),
-        LocalBody::File { home, path } => (home, path),
+        LocalBody::File { home, path, range } => (home, path, range),
     };
-    match file_body(home, path.clone(), tasks).await {
+    match file_body(home, path.clone(), range, tasks).await {
         Ok(opened) => local(cap, method, status, headers, opened, guard),
         Err(err) => {
             let message = format!("map-local {} cannot be read: {err}", path.display());
@@ -420,11 +420,11 @@ impl Session {
         match &route.rule {
             Some(rule) => tracing::info!(
                 "[MITM] {exit} {} (match {}/{})",
-                url.host,
+                url.raw,
                 rule.name,
                 rule.payload
             ),
-            None => tracing::info!("[MITM] {exit} {}", url.host),
+            None => tracing::info!("[MITM] {exit} {}", url.raw),
         }
         if reject == Reject::Drop {
             return Err(Unsent::Drop);
@@ -499,7 +499,11 @@ impl Session {
                         RULE_URL_REWRITE,
                         rule.source(),
                     );
-                    tracing::info!("[MITM] {} {}", rule.action.name(), target.url.host);
+                    tracing::info!(
+                        "[MITM] {} {} --> {replaced}",
+                        rule.action.name(),
+                        target.url.raw
+                    );
                     let mut headers = HeaderMap::new();
                     if let Ok(location) = HeaderValue::from_str(&replaced) {
                         headers.insert(LOCATION, location);
@@ -519,14 +523,14 @@ impl Session {
                             rule.action.name(),
                             rule.module.as_deref(),
                         );
-                        tracing::info!("[MITM] rewrite {} --> {}", target.url.host, rewritten.host);
+                        tracing::info!("[MITM] rewrite {} --> {}", target.url.raw, rewritten.raw);
                         target.url = rewritten;
                         target.rewritten = true;
                         *scan = rules.scan_request(&target.url.raw);
                     }
                     None => tracing::warn!(
-                        "[MITM] a rewrite for {} gave what is not an http or https URL",
-                        target.url.host
+                        "[MITM] rewrite of {} gave {replaced:?}, which is not an http or https URL",
+                        target.url.raw
                     ),
                 },
                 action => {
@@ -534,7 +538,7 @@ impl Session {
                         .cap
                         .note("url-rewrite", "", action.name(), rule.module.as_deref());
                     self.answered(target, AnsweredBy::Reject, RULE_URL_REWRITE, rule.source());
-                    tracing::info!("[MITM] {} {}", action.name(), target.url.host);
+                    tracing::info!("[MITM] {} {}", action.name(), target.url.raw);
                     let (status, headers, data) = reject_response(action);
                     return Some((status, headers, LocalBody::Bytes(data.into())));
                 }
@@ -543,7 +547,7 @@ impl Session {
         let rule = rules.map_local_from(scan, &target.url.raw, heads)?;
         target.cap.note("map-local", "", "", rule.module.as_deref());
         self.answered(target, AnsweredBy::MapLocal, RULE_MAP_LOCAL, rule.source());
-        tracing::info!("[MITM] map local {}", target.url.host);
+        tracing::info!("[MITM] map local {}", target.url.raw);
         Some((rule.status, rule.header.clone(), rule.body.clone()))
     }
 

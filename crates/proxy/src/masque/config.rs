@@ -28,6 +28,8 @@ pub(super) struct Config {
     pub(super) congestion: Congestion,
     pub(super) dns: Vec<DnsServer>,
     pub(super) timeout: Option<Duration>,
+    pub(super) tcp_buffers: Option<crate::stack::TcpBufferCeilings>,
+    pub(super) h2_windows: Option<concord_common::H2WindowLimit>,
 }
 
 impl Config {
@@ -73,10 +75,13 @@ impl Config {
         }
         let congestion = stack_congestion(opts)?;
         let dns = remote_dns(opts, l4)?;
-        let transport = transport(opts);
+        let mut transport = transport(opts);
+        concord_quic::limit_windows(&mut transport, ctx.quic_windows);
         let timeout =
             (opts.handshake_timeout != 0).then(|| Duration::from_secs(opts.handshake_timeout));
         Ok(Self {
+            tcp_buffers: ctx.tcp_buffers,
+            h2_windows: ctx.h2_windows,
             link: QuicLink {
                 egress,
                 server: concord_common::Address::new(&opts.server, opts.port),

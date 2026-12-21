@@ -11,12 +11,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::*;
+use concord_common::cidr::IpCidr;
 use concord_common::sync::lock;
 use concord_common::{
     Address, BoxStream, FlowHandler, FlowMeta, InboundKind, Tasks, UdpFlow, UdpPayload, UdpReply,
 };
 use concord_inbound::{
-    Cidr, ListenSpec, ListenerId, ListenerKind, Listeners, TproxyDatagram, Transparent,
+    ListenSpec, ListenerId, ListenerKind, Listeners, TproxyDatagram, Transparent,
 };
 use concord_test_support::port_to_bind_later;
 use socket2::Socket;
@@ -197,7 +198,7 @@ async fn a_lan_address_that_is_not_an_ip_is_an_error_for_every_listener() {
 #[tokio::test]
 async fn the_lan_lists_gate_accepted_connections() {
     let mut spec = mixed();
-    spec.lan_disallowed_ips = vec!["127.0.0.0/8".parse::<Cidr>().unwrap()];
+    spec.lan_disallowed_ips = vec![IpCidr::parse("127.0.0.0/8").unwrap()];
     let run = start(spec, Fake::echo()).await;
     let mut stream = connect(run.addr(ListenerKind::Mixed).await).await;
     let _ = stream.write_all(&[5, 1, 0]).await;
@@ -206,13 +207,13 @@ async fn the_lan_lists_gate_accepted_connections() {
 
     let mut open = mixed();
     open.mixed_port = Some(run.addr(ListenerKind::Mixed).await.port());
-    open.lan_allowed_ips = vec!["10.0.0.0/8".parse::<Cidr>().unwrap()];
+    open.lan_allowed_ips = vec![IpCidr::parse("10.0.0.0/8").unwrap()];
     assert!(reconcile(&run, &open).await.is_empty());
     let mut stream = connect(run.addr(ListenerKind::Mixed).await).await;
     let _ = stream.write_all(&[5, 1, 0]).await;
     assert!(read_to_close(&mut stream).await.is_empty());
 
-    open.lan_allowed_ips = vec!["127.0.0.0/8".parse::<Cidr>().unwrap()];
+    open.lan_allowed_ips = vec![IpCidr::parse("127.0.0.0/8").unwrap()];
     assert!(reconcile(&run, &open).await.is_empty());
     drop(socks5_session(run.addr(ListenerKind::Mixed).await, "ok.test", 80).await);
 }
@@ -243,7 +244,7 @@ async fn auth_and_the_handler_follow_a_reconcile_that_keeps_the_socket() {
     );
     let mut stream = connect(addr).await;
     stream.write_all(&[5, 1, 0]).await.unwrap();
-    assert_eq!(read_exact(&mut stream, 2).await, [5, 2]);
+    assert_eq!(read_exact(&mut stream, 2).await, [5, 0xff]);
 
     assert!(
         run.listeners
@@ -265,7 +266,7 @@ async fn a_source_under_skip_auth_prefixes_connects_without_credentials() {
     let spec = ListenSpec {
         mixed_port: Some(0),
         authentication: vec![("u".into(), "p".into())],
-        skip_auth: vec!["127.0.0.0/8".parse::<Cidr>().unwrap()],
+        skip_auth: vec![IpCidr::parse("127.0.0.0/8").unwrap()],
         ..Default::default()
     };
     let fake = Fake::echo();

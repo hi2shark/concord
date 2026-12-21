@@ -57,6 +57,15 @@ pub fn unauthorized() -> Response<Body> {
     error(StatusCode::UNAUTHORIZED, "Unauthorized")
 }
 
+/// For a connection to a controller that has closed or moved since it was accepted.
+pub fn retired() -> Response<Body> {
+    let mut response = empty(StatusCode::SERVICE_UNAVAILABLE);
+    response
+        .headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    response
+}
+
 /// A route mihomo has and Concord deliberately leaves out.
 pub fn unsupported() -> Response<Body> {
     error(StatusCode::NOT_IMPLEMENTED, "not supported by Concord")

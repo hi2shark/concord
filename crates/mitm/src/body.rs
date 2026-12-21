@@ -18,19 +18,22 @@ use crate::rules::LOCAL_PIECE;
 pub(crate) type Body = UnsyncBoxBody<Bytes, io::Error>;
 
 /// The file at `path` opened through `home` (handle-relative when elevated) and streamed in
-/// [LOCAL_PIECE] pieces. It states no length, as the file may change while it is read.
+/// [LOCAL_PIECE] pieces, or only the `(offset, len)` of it that `range` names. It states no
+/// length, as the file may change while it is read.
 pub(crate) async fn file_body(
     home: Arc<HomeDir>,
     path: PathBuf,
+    range: Option<(u64, u64)>,
     tasks: &concord_common::Tasks,
 ) -> io::Result<Body> {
     use futures_util::TryStreamExt;
+    use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 
     let std_file = tasks
         .spawn_blocking(move || home.open_read(&path))
         .await
         .map_err(io::Error::other)??;
-    let file = tokio::fs::File::from_std(std_file);
+    let mut file = tokio::fs::File::from_std(std_file);
     let meta = file.metadata().await?;
     if !meta.is_file() {
         return Err(io::Error::new(
@@ -38,7 +41,12 @@ pub(crate) async fn file_body(
             "not a regular file",
         ));
     }
-    let pieces = tokio_util::io::ReaderStream::with_capacity(file, LOCAL_PIECE).map_ok(Frame::data);
+    let (offset, len) = range.unwrap_or((0, u64::MAX));
+    if offset > 0 {
+        file.seek(io::SeekFrom::Start(offset)).await?;
+    }
+    let pieces = tokio_util::io::ReaderStream::with_capacity(file.take(len), LOCAL_PIECE)
+        .map_ok(Frame::data);
     Ok(http_body_util::StreamBody::new(pieces).boxed_unsync())
 }
 

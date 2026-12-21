@@ -30,7 +30,7 @@ use crate::node::{Ghost, Item, Leaf, Node};
 use crate::provider::{self, ProviderNodes, ProxyProvider};
 use crate::shared::Shared;
 
-pub use self::select::{SelectError, Staged};
+pub use self::select::{Prepared, SelectError, Staged};
 
 pub(crate) enum Entry {
     Leaf(Arc<Leaf>),
@@ -411,27 +411,6 @@ impl Outbounds {
         }
     }
 
-    /// `exitOfChains`: chains run from the hop that dialed out to the outermost
-    /// group, so they are read from the end to meet the balancer a route stops at.
-    pub fn exit_of_chains(&self, chains: &[String]) -> Option<String> {
-        for name in chains.iter().skip(1).rev() {
-            if self
-                .chain_group(name)
-                .is_some_and(|group| group.is_load_balance())
-            {
-                return Some(load_balancer_exit(name));
-            }
-        }
-        match self.node(chains.first()?)? {
-            Node::Leaf(leaf) => Some(node_exit(leaf.info())),
-            Node::Group(group) => Some(format!(
-                "{:?} {} ",
-                group.name().as_ref(),
-                group.type_name()
-            )),
-        }
-    }
-
     pub(super) fn seed_picks(&self) {
         let mut cache = lock(&self.last_picks);
         let _ = self.refresh_picks_into(&mut cache, true);
@@ -752,5 +731,32 @@ impl NodeDialer for Outbounds {
             self.note_dial_failed(&chain, leaf.info().kind, Network::Udp, err);
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod fixtures {
+    use super::*;
+
+    impl Outbounds {
+        /// mihomo's `exitOfChains`: read from the outermost group to meet the balancer a route stops at.
+        pub(crate) fn exit_of_chains(&self, chains: &[String]) -> Option<String> {
+            for name in chains.iter().skip(1).rev() {
+                if self
+                    .chain_group(name)
+                    .is_some_and(|group| group.is_load_balance())
+                {
+                    return Some(load_balancer_exit(name));
+                }
+            }
+            match self.node(chains.first()?)? {
+                Node::Leaf(leaf) => Some(node_exit(leaf.info())),
+                Node::Group(group) => Some(format!(
+                    "{:?} {} ",
+                    group.name().as_ref(),
+                    group.type_name()
+                )),
+            }
+        }
     }
 }

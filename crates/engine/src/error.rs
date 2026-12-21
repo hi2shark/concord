@@ -11,15 +11,23 @@ use concord_rules::{CompileSetError, RuleSetError};
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Rejection {
+    pub stage: Option<crate::compose::Stage>,
+    pub path: Option<String>,
+    pub line: Option<u32>,
+}
+
 /// Why an engine call failed. A caller branches on the variant; the text is for people.
 #[derive(Debug)]
 pub enum Failure {
-    /// The profile did not apply; when `fell_back`, the built-in default runs in its place,
-    /// otherwise the config in force stays.
+    /// The profile did not apply; when `fell_back`, the built-in default, which refuses every
+    /// connection, runs in its place, otherwise the config in force stays.
     ConfigRejected {
         message: String,
         source: Option<Arc<dyn std::error::Error + Send + Sync>>,
         fell_back: bool,
+        at: Rejection,
     },
     InvalidArguments(String),
     InvalidQuery(QueryError),
@@ -49,7 +57,14 @@ pub enum Failure {
     GeoUpdating(String),
     EngineBusy(&'static str),
     TeardownOwed,
+    /// A replay found no saved apply in the home, or, with `damaged`, one it cannot read.
+    NoSavedApply {
+        damaged: Option<String>,
+    },
     Config(ConfigError),
+    Compose(crate::compose::ComposeError),
+    HostEffectsOff,
+    NoRecipe,
     Io(io::Error),
     Core(String),
 }
@@ -74,7 +89,18 @@ impl std::fmt::Display for Failure {
             Failure::TeardownOwed => {
                 f.write_str("previous engine shutdown was cancelled; call shutdown before init")
             }
+            Failure::NoSavedApply { damaged: None } => {
+                f.write_str("the home holds no saved apply; the host has to apply a profile")
+            }
+            Failure::NoSavedApply {
+                damaged: Some(reason),
+            } => write!(f, "the saved apply cannot be read: {reason}"),
             Failure::Config(err) => write!(f, "{err}"),
+            Failure::Compose(err) => write!(f, "{err}"),
+            Failure::HostEffectsOff => {
+                f.write_str("the recipe in force has host-effects off, which a patch does not undo")
+            }
+            Failure::NoRecipe => f.write_str("the config in force was not made from a recipe"),
             Failure::Io(err) => write!(f, "{err}"),
         }
     }
@@ -93,6 +119,7 @@ impl std::error::Error for Failure {
             Failure::RuleSet(err) => Some(err),
             Failure::Open { source, .. } => Some(source),
             Failure::Config(err) => err.source(),
+            Failure::Compose(err) => Some(&err.error),
             Failure::Io(err) => err.source(),
             Failure::InvalidArguments(_)
             | Failure::ProviderNotFound { .. }
@@ -101,6 +128,9 @@ impl std::error::Error for Failure {
             | Failure::GeoUpdating(_)
             | Failure::EngineBusy(_)
             | Failure::TeardownOwed
+            | Failure::NoSavedApply { .. }
+            | Failure::HostEffectsOff
+            | Failure::NoRecipe
             | Failure::Core(_) => None,
         }
     }
@@ -135,6 +165,7 @@ impl Failure {
             message,
             source: Some(Arc::new(source)),
             fell_back: true,
+            at: Rejection::default(),
         }
     }
 
@@ -144,7 +175,15 @@ impl Failure {
             message,
             source: Some(Arc::new(source)),
             fell_back: false,
+            at: Rejection::default(),
         }
+    }
+
+    pub(crate) fn rejected_at(mut self, rejection: Rejection) -> Self {
+        if let Failure::ConfigRejected { at, .. } = &mut self {
+            *at = rejection;
+        }
+        self
     }
 }
 

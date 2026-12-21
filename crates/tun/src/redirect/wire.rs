@@ -42,6 +42,7 @@ const ELEM_INTERVAL_END: u32 = 0x1;
 // nftables userspace's datatype numbers; the kernel stores them for `nft list`.
 const TYPE_IPV4_ADDR: u32 = 7;
 const TYPE_IPV6_ADDR: u32 = 8;
+const TYPE_ETHER_ADDR: u32 = 9;
 const TYPE_INET_PROTO: u32 = 12;
 
 const REG: u32 = 1;
@@ -51,6 +52,7 @@ const VERDICT_ACCEPT: u32 = 1;
 const VERDICT_RETURN: u32 = -5_i32 as u32;
 
 const META_MARK: u32 = 3;
+const META_IIFTYPE: u32 = 8;
 const META_IIFNAME: u32 = 6;
 const META_OIFNAME: u32 = 7;
 const META_SKUID: u32 = 10;
@@ -65,6 +67,7 @@ const CMP_NEQ: u32 = 1;
 const CMP_LTE: u32 = 3;
 const CMP_GTE: u32 = 5;
 
+const BASE_LL_HEADER: u32 = 0;
 const BASE_NETWORK: u32 = 1;
 const BASE_TRANSPORT: u32 = 2;
 
@@ -351,6 +354,7 @@ impl Batch {
 
     fn add_set(&mut self, id: u32, set: &Set) {
         let (flags, kind, width) = match &set.kind {
+            SetKind::Mac(_) => (SET_F_CONSTANT, TYPE_ETHER_ADDR, 6),
             SetKind::Protocols(_) => (SET_F_CONSTANT, TYPE_INET_PROTO, 1),
             SetKind::Addresses(Family::V4, _) => (SET_F_INTERVAL, TYPE_IPV4_ADDR, 4),
             SetKind::Addresses(Family::V6, _) => (SET_F_INTERVAL, TYPE_IPV6_ADDR, 16),
@@ -365,6 +369,12 @@ impl Batch {
             .u32(10, id);
         self.message(NEWSET, NLM_F_CREATE, &attrs);
         match &set.kind {
+            SetKind::Mac(addresses) => {
+                for chunk in addresses.chunks(RANGES_PER_MESSAGE) {
+                    let keys: Vec<_> = chunk.iter().map(|mac| (mac.to_vec(), false)).collect();
+                    self.add_elements(set.name, &keys);
+                }
+            }
             SetKind::Protocols(protocols) => {
                 let keys: Vec<_> = protocols.iter().map(|p| (vec![*p], false)).collect();
                 self.add_elements(set.name, &keys);
@@ -580,6 +590,17 @@ fn nfproto(ipv4: bool) -> u8 {
     if ipv4 { NFPROTO_IPV4 } else { NFPROTO_IPV6 }
 }
 
+fn not_destination_natted(exprs: &mut Exprs<'_>) {
+    exprs
+        .ct(CT_STATUS)
+        .expr("bitwise", |a| {
+            a.u32(1, REG).u32(2, REG).u32(3, 4);
+            a.data(4, &IPS_DST_NAT.to_ne_bytes());
+            a.data(5, &0_u32.to_ne_bytes());
+        })
+        .cmp(CMP_EQ, &0_u32.to_ne_bytes());
+}
+
 fn encode(exprs: &mut Exprs<'_>, term: &Term) {
     match term {
         Term::Nfproto(family) => {
@@ -608,6 +629,12 @@ fn encode(exprs: &mut Exprs<'_>, term: &Term) {
         Term::SaddrIn { family, set } => {
             address(exprs, *family, false);
             exprs.lookup(set, true);
+        }
+        Term::NonEthernet => {
+            exprs.meta(META_IIFTYPE).cmp(CMP_NEQ, &1_u16.to_ne_bytes());
+        }
+        Term::SourceMac { set, inside } => {
+            exprs.payload(BASE_LL_HEADER, 6, 6).lookup(set, *inside);
         }
         Term::Iif(name) => {
             exprs.name(META_IIFNAME, CMP_EQ, name);
@@ -645,16 +672,7 @@ fn encode(exprs: &mut Exprs<'_>, term: &Term) {
         Term::Dport(range) => {
             exprs.port(2, range.start, range.end);
         }
-        Term::NotDestinationNatted => {
-            exprs
-                .ct(CT_STATUS)
-                .expr("bitwise", |a| {
-                    a.u32(1, REG).u32(2, REG).u32(3, 4);
-                    a.data(4, &IPS_DST_NAT.to_ne_bytes());
-                    a.data(5, &0_u32.to_ne_bytes());
-                })
-                .cmp(CMP_EQ, &0_u32.to_ne_bytes());
-        }
+        Term::NotDestinationNatted => not_destination_natted(exprs),
         Term::Mptcp => {
             exprs
                 .expr("exthdr", |a| {
@@ -831,6 +849,38 @@ mod tests {
         assert_eq!(elements(added[0]).len(), 2 * 1023);
         let total: usize = added.iter().map(|m| elements(m).len()).sum();
         assert_eq!(total, 4000);
+    }
+
+    #[test]
+    fn mac_lookup_uses_the_ethernet_source_and_six_byte_keys() {
+        let mut batch = Batch::new();
+        let mac = [2, 3, 4, 5, 6, 7];
+        batch.add_set(
+            1,
+            &Set {
+                name: "s",
+                kind: SetKind::Mac(vec![mac]),
+            },
+        );
+        let (bytes, _) = batch.finish();
+        let messages = messages(&bytes);
+        assert_eq!(attr(&messages[1].attrs, 4), 9_u32.to_be_bytes());
+        assert_eq!(attr(&messages[1].attrs, 5), 6_u32.to_be_bytes());
+        assert_eq!(elements(&messages[2]), [(mac.to_vec(), false)]);
+        let exprs = expressions(&[
+            Term::NonEthernet,
+            Term::SourceMac {
+                set: "s",
+                inside: false,
+            },
+        ]);
+        assert_eq!(attr(&exprs[0].1, 2), 8_u32.to_be_bytes());
+        assert_eq!(attr(&exprs[1].1, 2), CMP_NEQ.to_be_bytes());
+        assert_eq!(attr(&attr(&exprs[1].1, 3), 1), 1_u16.to_ne_bytes());
+        assert_eq!(attr(&exprs[2].1, 2), 0_u32.to_be_bytes());
+        assert_eq!(attr(&exprs[2].1, 3), 6_u32.to_be_bytes());
+        assert_eq!(attr(&exprs[2].1, 4), 6_u32.to_be_bytes());
+        assert_eq!(attr(&exprs[3].1, 5), LOOKUP_F_INV.to_be_bytes());
     }
 
     #[test]

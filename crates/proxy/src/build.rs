@@ -16,7 +16,7 @@ pub fn build_outbound(def: &ProxyDef, ctx: &BuildCtx) -> Result<Arc<dyn Outbound
         return Ok(outbound);
     }
     match def.smux.as_ref().filter(|smux| smux.enabled) {
-        Some(smux) => crate::smux::wrap(outbound, smux, &ctx.tasks),
+        Some(smux) => crate::smux::wrap(outbound, smux, &ctx.tasks, ctx.h2_windows),
         None => Ok(outbound),
     }
 }

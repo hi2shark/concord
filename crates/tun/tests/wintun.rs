@@ -119,6 +119,155 @@ async fn every_ipv4_prefix_is_on_the_adapter() {
     );
 }
 
+/// The adapter's interface GUID, lower-case and without braces.
+fn guid_on(alias: &str) -> String {
+    let script = format!("(Get-NetAdapter -Name '{alias}').InterfaceGuid");
+    let shown = Command::new("powershell")
+        .args(["-NoProfile", "-Command", &script])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&shown.stdout)
+        .trim()
+        .trim_matches(['{', '}'])
+        .to_ascii_lowercase()
+}
+
+fn created_guid(device: Option<&str>) -> (String, String) {
+    let options = TunOptions {
+        device: device.map(str::to_owned),
+        inet4_address: Prefix::new([198, 18, 245, 1].into(), 30)
+            .into_iter()
+            .collect(),
+        ..TunOptions::default()
+    };
+    let device = TunDevice::create(&options).unwrap();
+    (device.name().to_owned(), guid_on(device.name()))
+}
+
+#[tokio::test]
+#[ignore = "needs administrator rights and creates a wintun adapter"]
+async fn an_adapter_keeps_the_guid_of_its_name_across_recreation() {
+    let named = "concord-wintun-guid";
+    for _ in 0..2 {
+        assert_eq!(
+            created_guid(Some(named)).1,
+            "1cb491f3-c9cd-c55e-55eb-bf228c3f8a09"
+        );
+    }
+    assert_eq!(
+        created_guid(Some("concord-wintun-guid2")).1,
+        "57cafd76-21f9-5ba4-aef4-455cb071b421"
+    );
+    let (name, guid) = created_guid(None);
+    assert_eq!(name, "tun0");
+    assert_eq!(guid, "0dccc63e-5622-3880-1e09-7cc9c46ad7b4");
+}
+
+/// Every wintun export takes at most three register-sized arguments, so one signature forwards
+/// them all.
+const REFUSE_TUN0: &str = r#"
+use std::ffi::c_void;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn LoadLibraryW(name: *const u16) -> *mut c_void;
+    fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+    fn SetLastError(code: u32);
+}
+
+type Export = unsafe extern "C" fn(usize, usize, usize) -> usize;
+
+fn real(name: &str) -> Export {
+    let path: Vec<u16> = REAL.encode_utf16().chain([0]).collect();
+    unsafe {
+        let export = GetProcAddress(LoadLibraryW(path.as_ptr()), name.as_ptr());
+        std::mem::transmute::<*mut c_void, Export>(export)
+    }
+}
+
+macro_rules! forward {
+    ($($name:ident)*) => {$(
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $name(a: usize, b: usize, c: usize) -> usize {
+            unsafe { real(concat!(stringify!($name), "\0"))(a, b, c) }
+        }
+    )*};
+}
+
+forward! {
+    WintunAllocateSendPacket WintunCloseAdapter WintunDeleteDriver WintunEndSession
+    WintunGetAdapterLUID WintunGetReadWaitEvent WintunGetRunningDriverVersion WintunOpenAdapter
+    WintunReceivePacket WintunReleaseReceivePacket WintunSendPacket WintunSetLogger
+    WintunStartSession
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn WintunCreateAdapter(name: *const u16, kind: usize, guid: usize) -> usize {
+    let refused: Vec<u16> = "tun0\0".encode_utf16().collect();
+    unsafe {
+        if refused.iter().enumerate().all(|(at, unit)| *name.add(at) == *unit) {
+            SetLastError(5);
+            return 0;
+        }
+        real("WintunCreateAdapter\0")(name as usize, kind, guid)
+    }
+}
+"#;
+
+/// Builds a `wintun.dll` that refuses to create `tun0` and hands every other call to the real one.
+fn wintun_refusing_tun0() -> std::path::PathBuf {
+    let dir = std::env::current_exe()
+        .unwrap()
+        .with_file_name("wintun-refusing-tun0");
+    std::fs::create_dir_all(&dir).unwrap();
+    let real = dir.join("wintun_real.dll");
+    std::fs::copy(DLL, &real).unwrap();
+    let source = dir.join("shim.rs");
+    let real = real.to_str().unwrap();
+    std::fs::write(
+        &source,
+        format!("{REFUSE_TUN0}\nconst REAL: &str = {real:?};\n"),
+    )
+    .unwrap();
+    let dll = dir.join("wintun.dll");
+    let rustc = Command::new("rustc")
+        .args(["--edition", "2024", "--crate-type", "cdylib", "-o"])
+        .arg(&dll)
+        .arg(&source)
+        .status()
+        .unwrap();
+    assert!(rustc.success());
+    dll
+}
+
+#[tokio::test]
+#[ignore = "needs administrator rights and creates a wintun adapter"]
+async fn an_unnamed_adapter_that_cannot_be_created_takes_the_next_name() {
+    const SHIM: &str = "CONCORD_TEST_WINTUN_SHIM";
+    let Ok(shim) = std::env::var(SHIM) else {
+        // wintun refuses to work beside a second copy of itself in one process, and the shim
+        // keeps its copy loaded.
+        let test = Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--nocapture", "--exact"])
+            .arg("an_unnamed_adapter_that_cannot_be_created_takes_the_next_name")
+            .env(SHIM, wintun_refusing_tun0())
+            .status()
+            .unwrap();
+        assert!(test.success());
+        return;
+    };
+    let options = TunOptions {
+        inet4_address: Prefix::new([198, 18, 243, 1].into(), 30)
+            .into_iter()
+            .collect(),
+        wintun_path: Some(shim.into()),
+        ..TunOptions::default()
+    };
+    let device = TunDevice::create(&options).unwrap();
+    assert_eq!(device.name(), "tun1");
+    assert_eq!(guid_on("tun1"), "28e250a9-5b51-79a3-c81a-ddbd57e6205d");
+}
+
 const LIMIT: Duration = Duration::from_secs(10);
 const SETTLE: Duration = Duration::from_millis(500);
 const PROBE: &[u8] = b"concord-wintun-read-probe";

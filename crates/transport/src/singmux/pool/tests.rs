@@ -50,7 +50,10 @@ fn slow_dials(options: SingMuxOptions, refused: bool) -> (Arc<SingMuxClient>, Ar
         })
     });
     let tasks = Tasks::current(Default::default(), Default::default());
-    (SingMuxClient::new(options, dial, tasks), dials)
+    (
+        SingMuxClient::with_windows(options, dial, tasks, None),
+        dials,
+    )
 }
 
 fn capped(max_connections: usize) -> SingMuxOptions {
@@ -242,7 +245,7 @@ async fn a_shared_dial_keeps_its_creators_chain_and_query_trail() {
             })
         });
         let tasks = Tasks::current(Default::default(), Default::default());
-        let client = SingMuxClient::new(capped(1), dial, tasks);
+        let client = SingMuxClient::with_windows(capped(1), dial, tasks, None);
         let scope = Default::default();
         let mut first = Box::pin(client.offer(&scope));
         let handoff = async {
@@ -387,10 +390,11 @@ async fn reset_evicts_synchronously_cancels_the_dial_in_flight_and_keeps_the_pos
         max_streams: 1,
         ..SingMuxOptions::default()
     };
-    let client = SingMuxClient::new(
+    let client = SingMuxClient::with_windows(
         options,
         dial,
         Tasks::current(Default::default(), Default::default()),
+        None,
     );
     let target = Address::new("1.2.3.4", 80);
 
@@ -499,10 +503,11 @@ async fn brutal_passes_over_a_session_that_takes_no_more_streams() {
         }),
         ..SingMuxOptions::default()
     };
-    let client = SingMuxClient::new(
+    let client = SingMuxClient::with_windows(
         options,
         dial,
         Tasks::current(Default::default(), Default::default()),
+        None,
     );
     let draining: Arc<dyn MuxSession> = Arc::new(Admitting(false));
     lock(&client.pool).sessions.push(draining.clone());
@@ -583,10 +588,11 @@ async fn only_brutal_picks_a_session_whose_reset_is_unanswered() {
             }),
             ..SingMuxOptions::default()
         };
-        let client = SingMuxClient::new(
+        let client = SingMuxClient::with_windows(
             options,
             dial,
             Tasks::current(Default::default(), Default::default()),
+            None,
         );
         lock(&client.pool).sessions.push(Arc::new(Unanswered));
         let picked = client.offer(&Default::default()).await.is_ok();
@@ -604,10 +610,11 @@ async fn brutal_asks_each_session_once_per_pick() {
         }),
         ..SingMuxOptions::default()
     };
-    let client = SingMuxClient::new(
+    let client = SingMuxClient::with_windows(
         options,
         dial,
         Tasks::current(Default::default(), Default::default()),
+        None,
     );
     let session: Arc<dyn MuxSession> =
         Arc::new(AdmitsLater(std::sync::atomic::AtomicBool::new(false)));
@@ -630,10 +637,11 @@ async fn after_an_unanswered_open(
             Box::pin(async move { Ok(Box::new(near) as BoxStream) })
         })
     };
-    let client = SingMuxClient::new(
+    let client = SingMuxClient::with_windows(
         SingMuxOptions::default(),
         dial,
         Tasks::current(Default::default(), Default::default()),
+        None,
     );
     let target = Address::new("1.2.3.4", 80);
     let mut first = client

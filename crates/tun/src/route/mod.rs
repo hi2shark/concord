@@ -35,12 +35,12 @@ use crate::runner::SelfExclusion;
 pub use binding::InterfaceBinding;
 pub use desktop::{ManagerBackend, plan_desktop};
 pub use linux::plan_linux;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(linux_host, test))]
 pub(crate) use ranges::auto_route_ranges;
 pub use ranges::{excluded_uids, subtract};
 pub use strict::{Cond, FilterSpec, Layer, StrictRoute, Verdict};
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_host)]
 pub use linux::NetlinkBackend;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -248,7 +248,7 @@ pub enum Os {
 
 impl Os {
     pub fn current() -> Os {
-        if cfg!(target_os = "linux") {
+        if cfg!(linux_host) {
             Os::Linux
         } else if cfg!(target_os = "macos") {
             Os::MacOs

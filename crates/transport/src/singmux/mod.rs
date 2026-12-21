@@ -144,10 +144,17 @@ pub struct SingMuxClient {
     dial: MuxDialFn,
     pool: Mutex<SessionPool>,
     tasks: Tasks,
+    /// On the HTTP/2 connections of the `h2mux` protocol.
+    windows: Option<concord_common::H2WindowLimit>,
 }
 
 impl SingMuxClient {
-    pub fn new(mut opts: SingMuxOptions, dial: MuxDialFn, tasks: Tasks) -> Arc<Self> {
+    pub fn with_windows(
+        mut opts: SingMuxOptions,
+        dial: MuxDialFn,
+        tasks: Tasks,
+        windows: Option<concord_common::H2WindowLimit>,
+    ) -> Arc<Self> {
         // sing-mux's `cmp.Or(maxStreams, minStreams, 8)` (`client.go:251`).
         if opts.max_connections == 0 && opts.max_streams == 0 {
             opts.max_streams = match opts.min_streams {
@@ -163,6 +170,7 @@ impl SingMuxClient {
             dial,
             pool: Mutex::new(SessionPool::default()),
             tasks,
+            windows,
         })
     }
 
@@ -271,7 +279,14 @@ impl SingMuxClient {
             MuxProtocol::Smux => Arc::new(SmuxSession::client(conn, &self.tasks, reserved)),
             MuxProtocol::Yamux => Arc::new(YamuxSession::client(conn, &self.tasks, reserved)),
             MuxProtocol::H2Mux => Arc::new(
-                H2MuxSession::new(conn, &self.tasks, self.opts.tcp_timeout, reserved).await?,
+                H2MuxSession::new(
+                    conn,
+                    &self.tasks,
+                    self.opts.tcp_timeout,
+                    reserved,
+                    self.windows,
+                )
+                .await?,
             ),
         };
         if let Some(brutal) = self.opts.brutal

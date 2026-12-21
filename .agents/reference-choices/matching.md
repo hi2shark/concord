@@ -573,9 +573,10 @@ Concord already takes these from the references; keep them unless the reference 
 - [language-neutral] **mieru** MTU 1400, window 16–4096, send queue 1024, ACK delay 1 ms, retransmission check 10 ms,
   back-off 1.5 up to 10 s, heartbeat 5 s with 1 s jitter, initial RTO 2 s, stream padding at most 255
   (`mieru/v3/pkg/protocol/session.go:51-54`, `:82`, `pkg/congestion/rtt.go`).
-- [language-neutral] **Tunnel and sockets** follow mihomo: UDP session timeout 60 s (`tunnel/tunnel.go:63`), dial
-  timeout 5 s (`component/dialer/dialer.go:22`), TCP keepalive 15 s. **WireGuard** MTU 1408 (`adapter/outbound/wireguard.go`).
-  **TUN** MTU 9000 (`listener/sing_tun/server.go`).
+- [language-neutral] **Tunnel and sockets** follow mihomo: dial timeout 5 s (`component/dialer/dialer.go:22`), TCP
+  keepalive 15 s. UDP idle follows sing-box instead of mihomo's 60 s (`tunnel/tunnel.go:63`): 10 s for DNS, NTP and
+  STUN, 30 s for QUIC and DTLS, 5 min otherwise (`constant/timeout.go:12,22-35`), as in `tunables/tunnel.md`.
+  **WireGuard** MTU 1408 (`adapter/outbound/wireguard.go`). **TUN** MTU 9000 (`listener/sing_tun/server.go`).
 
 - [language-neutral] **Hysteria, Hysteria2 and ShadowQUIC Brutal admission** make each reference's check under Quinn's
   API. mihomo's Hysteria admits a packet while the bytes in flight are strictly less than the window
@@ -604,16 +605,23 @@ Concord already takes these from the references; keep them unless the reference 
   routes zero-CID replies by remote address (`vendor/quinn-proto/src/endpoint.rs:1110-1116`), and port hopping already
   restores the logical base port in `crates/quic/src/socket.rs` (`WrappedSocket::poll_recv`) before that lookup.
 
-- [language-neutral] **Interface lookups for auto-detect** answer from one reading of the interfaces and the
-  default route, read again only after a change. sing-box `824dbcf` binds a dial through `AutoDetectInterfaceFunc`
-  (`route/network.go:342-366`): the destination is looked up in the cached `DefaultInterfaceFinder` (sing
-  `03a6cce6`, `common/control/bind_finder_default.go:113-131`), else the monitor's default interface is taken
-  (sing-tun `611d83b7`, `monitor_shared.go:115`); the table is re-read from the monitor's callback
-  (`route/network.go:178`, `:267-270`), which watches the netlink link, address and route groups
-  (`monitor_linux.go:18-22`). Concord's `netinfo::Cache` drops its `Tables` on those netlink groups, on
-  `set_excluded_interfaces` and on the host's network change, and reads them again after 20 s at most, mihomo's
-  bound for its interface table (`component/iface/iface.go:35`). `is_local_ip` and a configured `interface-name`
-  answer from the same reading.
+- [language-neutral] **Interface lookups for auto-detect** answer from one reading of the interfaces and the default
+  route, read again only after a change. sing-box `824dbcf` binds a dial through `AutoDetectInterfaceFunc`
+  (`route/network.go:342-366`): the destination is looked up in the cached `DefaultInterfaceFinder` (sing `03a6cce6`,
+  `common/control/bind_finder_default.go:113-131`), else the monitor's default interface is taken (sing-tun
+  `611d83b7`, `monitor_shared.go:115`); the table is read again by the monitor's callback (sing-tun
+  `monitor_shared.go:74-93`; sing-box's own refresh is `route/network.go:267-270`), and the monitor watches the
+  netlink link, address and route groups (`monitor_linux.go:18-22`), a route socket on macOS (`monitor_darwin.go:66`)
+  and route and interface change callbacks on Windows (`monitor_windows.go:40-46`). Concord's `netinfo::Cache` drops
+  its `Tables` on those netlink groups, on the same route socket's link, address and network route messages, on the
+  same two Windows callbacks and the unicast address callback (`crates/platform/src/netinfo/watch.rs`), on
+  `set_excluded_interfaces` and on the host's network change, and reads them again after 20 s at most, mihomo's bound
+  for its interface table (`component/iface/iface.go:35`). sing-tun re-reads one second after the last change
+  (`monitor_shared.go:74-93`); Concord reads at the next lookup after it. The route socket's host routes, the
+  neighbour entries ARP and NDP add and remove, do not drop the `Tables`, which leave them out; sing-tun's re-read on
+  them only compares the default interface again. `is_local_ip` and a configured `interface-name` answer from the same
+  reading. The watch only drops the `Tables`: sing-box also resets the network once its default interface changes
+  (`route/network.go:587-596`), and Concord leaves that reset to the host's network change (`network.update`).
 
 - [runtime-bound] **Runtime worker threads** are one per CPU the process may use, on every platform: Tokio's
   default (`tokio-1.54.1/src/loom/std/mod.rs:99`, `available_parallelism`) and what Go gives mihomo and sing-box
@@ -747,13 +755,14 @@ Concord already takes these from the references; keep them unless the reference 
   (`Poll::Ready(Ok(()))` only, sampling the post-send timestamp under `RelayOut`'s single `Mutex` state lock,
   matching `common/canceler/packet_timeout.go:39-40,53-57`, while `Pending`/errors do not renew and sends at
   or after expiry are refused with `BrokenPipe` without touching the socket; separate from `concord-tunnel`'s
-  60 s default UDP idle threshold at `crates/tunnel/src/runtime.rs:35` and 1 s sweep tick at
-  `crates/tunnel/src/udp/sweep.rs:3,18-23`), validates declared endpoints and access policy upfront (`0x08`
+  per-port UDP idle timeouts in `crates/tunnel/src/udp/idle.rs` and 1 s sweep tick at
+  `crates/tunnel/src/udp/sweep.rs`), validates declared endpoints and access policy upfront (`0x08`
   on wire `ATYP_DOMAIN`, unknown `ATYP`, or incompatible cross-family declarations other than
   unspecified-address fallback to the TCP peer IP and cross-family loopback port-0 fallback to loopback;
   `0x02` on multicast/broadcast/LAN deny/cross-IP handshake-auth policy violations; `0x01` on `MAX_ASSOCS`
-  cap or bind error; `0x07` when `udp: false`), latches the first valid datagram on port 0 without additional
-  UDP authentication, and revokes write-back admission by expiring `RelayOut`'s deadline: the idle timer
+  cap or bind error; `0x07` when `udp: false`), sends replies to the source of the latest admitted datagram
+  as `sing` `03a6cce6` `serverPacketConn` does (`common/bufio/bind.go:135-151`; `RelayOut::try_admit` records it
+  under the deadline's lock) without additional UDP authentication, and revokes write-back admission by expiring `RelayOut`'s deadline: the idle timer
   (`RelayOut::idle_expired`) finds it passed under the lock, and every way out of the relay (that, TCP control
   closure, task cancellation) runs `RelayOut::stop` through `StopOnDrop`, while the receive loop refuses expired
   packets via `RelayOut::try_admit`.
@@ -762,7 +771,8 @@ Concord already takes these from the references; keep them unless the reference 
   `FlowHandler` fallbacks without `open_udp_assoc` use `BoundHandler` whose `close()` is a no-op while reply
   admission is still revoked); the relay loops and the sole relay `UdpSocket` are dropped with the relay.
   `concurrent_same_ip_associations_keep_distinct_users_and_flow_ids`,
-  `unassociated_client_on_same_ip_is_rejected`,
+  `a_declared_port_admits_only_itself_and_port_zero_replies_to_the_latest_source`,
+  `a_reply_handed_out_before_the_client_moves_reaches_where_it_moved`,
   `closing_control_connection_rejects_in_flight_replies_and_frees_relay_port`,
   `reusing_client_udp_endpoint_in_new_association_gets_new_conn_and_user`,
   `named_socks_listener_with_udp_disabled_rejects_udp_associate`,
@@ -781,22 +791,15 @@ Concord already takes these from the references; keep them unless the reference 
   `wake_all_releases_waiters_lock_before_invoking_wakers`, and
   `ordinary_udp_future_drop_does_not_cancel_shared_tcp_accept_token` hold it.
 
-- [language-neutral] **Character classes in rules and filters** follow regexp2 v1.12.0 when a pattern fails
-  both Rust compilers. mihomo at `3c0d10a5` uses `MatchString` for DOMAIN-REGEX (`rules/common/domain_regex.go:19-22,34`).
-  In `syntax/parser.go:1476-1620` a set escape cannot start a range, so the hyphen in `[\w-.]` is literal.
-  `filter::respell::for_search` reads classes, groups, scoped i/m/s and counts (`syntax/parser.go:548-553,657-659,1635-1651`).
-  A final non-multiline `$` allows one trailing LF (`runner.go:568-585`). Consuming it is equivalent only
-  for a boolean search with no following atom. Name replacements use the original compiler because they need
-  match spans (`adapter/provider/override.go:77-80`). The retry expands ASCII case pairs using Go's lowercase
-  mapping (`runner.go:1158-1160`). It uses regexp2's word categories (`syntax/charclass.go:341-345`)
-  and the same Unicode data as the initial regex engine for all properties. The locked regex-syntax 0.8.11
-  uses Unicode 16. The default mihomo release workflow selects Go 1.26 (`.github/workflows/build.yml:162-167`),
-  whose standard library uses Unicode 15. `retries_use_the_same_unicode_tables_as_the_first_compile` checks
-  characters that differ across versions. The 10 MiB budget for property expansion in the retry text is
-  independent of the compiled regex limit of the same size (regex 1.13.1 `src/builders.rs:53`).
-  Unsupported forms, including subtraction, lookaround, mixed negative categories and non-ASCII literals under
-  case folding, retain the first error. Inline failures stop the config (`config/config.go:1116-1118`). Classical rule sets
-  skip the entry and warn (`rules/provider/classical_strategy.go:41-48`). `class_literals_read_as_regexp2_reads_them`,
-  `filter_anchors_and_case_follow_their_scope`, `a_pattern_that_compiles_as_written_keeps_its_reading`,
-  `a_class_it_cannot_respell_keeps_the_original_error`, `name_rewrites_require_exact_match_spans` and
-  `a_hyphen_after_a_class_escape_is_a_literal_inline_and_in_a_rule_set` hold these boundaries.
+- [language-neutral] **Character classes in rules and filters** follow regexp2 v1.12.0 where Rust's compilers
+  refuse them. mihomo at `3c0d10a5` compiles `DOMAIN-REGEX` with regexp2 (`rules/common/domain_regex.go:34`), where
+  a `-` after a class escape such as `\w`, and a `[` that opens no subtraction, are literals
+  (`syntax/parser.go:1476-1620`). A pattern that compiles neither as written nor through `fancy-regex` is compiled
+  once more with those characters, and `&` and `~`, escaped inside brackets (`filter::escape_class_literals`), when
+  that changes its text; one that compiles as written, such as `^[a[b]]$` or `[a&&b]`, keeps Rust's reading. Anchors,
+  a non-multiline `$` before a final newline, case folding and the `\w` table follow Rust's `regex` for every
+  pattern, as `docs/compatibility.md` says. Inline failures stop the config
+  (`config/config.go:1116-1118`); classical rule sets skip the entry and warn
+  (`rules/provider/classical_strategy.go:41-48`). `class_literals_read_as_regexp2_reads_them`,
+  `a_pattern_that_compiles_as_written_keeps_its_reading`, `a_pattern_neither_reading_compiles_is_refused_naming_it`
+  and `a_hyphen_after_a_class_escape_is_a_literal_inline_and_in_a_rule_set` hold these boundaries.

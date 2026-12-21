@@ -34,7 +34,7 @@ impl ObjectFields for Patch {
         key: &str,
         fields: &mut M,
     ) -> Result<(), M::Error> {
-        let update = &mut self.update;
+        let update = &mut self.update.general;
         match fold_field(key).as_str() {
             "mode" => update.mode = read_name(fields, TunnelMode::parse)?,
             "find-process-mode" => {
@@ -70,7 +70,7 @@ impl Patch {
                 refused.push("tun".to_string());
             } else {
                 refused.extend(tun.refused.into_iter().map(|key| format!("tun.{key}")));
-                self.update.tun = Some(ConfigTunUpdate {
+                self.update.general.tun = Some(ConfigTunUpdate {
                     enable: tun.enable,
                     device: tun.device,
                     auto_route: tun.auto_route,
@@ -179,10 +179,10 @@ mod tests {
             "unknown-key": 1,
         });
         let params = patch_params(body, true).ok().unwrap();
-        assert_eq!(params.mode, Some(TunnelMode::Global));
-        assert_eq!(params.log_level, Some(LogLevel::Warning));
-        assert_eq!(params.allow_lan, Some(true));
-        assert_eq!(params.mixed_port, Some(7891));
+        assert_eq!(params.general.mode, Some(TunnelMode::Global));
+        assert_eq!(params.general.log_level, Some(LogLevel::Warning));
+        assert_eq!(params.general.allow_lan, Some(true));
+        assert_eq!(params.general.mixed_port, Some(7891));
     }
 
     #[test]
@@ -193,12 +193,12 @@ mod tests {
             "lan-disallowed-ips": [],
         });
         let params = patch_params(body, true).ok().unwrap();
-        assert_eq!(params.bind_address.as_deref(), Some("192.168.1.2"));
+        assert_eq!(params.general.bind_address.as_deref(), Some("192.168.1.2"));
         assert_eq!(
-            params.lan_allowed_ips,
+            params.general.lan_allowed_ips,
             Some(vec!["192.168.0.0/16".parse().unwrap()])
         );
-        assert_eq!(params.lan_disallowed_ips, Some(Vec::new()));
+        assert_eq!(params.general.lan_disallowed_ips, Some(Vec::new()));
         let body = json!({ "lan-allowed-ips": "192.168.0.0/16" });
         assert!(matches!(patch_params(body, true), Err(Refusal::Invalid)));
     }
@@ -222,7 +222,7 @@ mod tests {
         let params = patch_params(json!({ "tun": { "enable": true } }), false)
             .ok()
             .unwrap();
-        assert_eq!(params.tun.map(|tun| tun.enable), Some(true));
+        assert_eq!(params.general.tun.map(|tun| tun.enable), Some(true));
     }
 
     #[test]
@@ -235,7 +235,7 @@ mod tests {
             json!({}),
         ] {
             let body = json!({ "tun": { "enable": true, "stack": stack } });
-            let tun = patch_params(body, false).unwrap().tun.unwrap();
+            let tun = patch_params(body, false).unwrap().general.tun.unwrap();
             assert_eq!(
                 (tun.enable, tun.device, tun.auto_route),
                 (true, None, None),

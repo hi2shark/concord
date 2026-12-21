@@ -1,4 +1,5 @@
 mod bench;
+mod comments;
 mod commits;
 #[cfg(test)]
 mod default_features;
@@ -52,6 +53,7 @@ fn main() -> ExitCode {
         Some("check-size") => size::check(args.next().as_deref(), args.next().as_deref()),
         Some("bench") => bench::run(args.collect()),
         Some("check-commits") => commits::check(&args.collect::<Vec<_>>()),
+        Some("check-comments") => comments::check(&args.collect::<Vec<_>>()),
         Some("mihomo-keys") => mihomo_keys::run(args.next().as_deref()),
         Some("check-interop-peers") => interop_peers::check(),
         Some("check-go") => go::check(),
@@ -63,7 +65,7 @@ fn main() -> ExitCode {
         Some("module-corpus") => module_corpus::run(),
         _ => Err(
             "usage: xtask check-layers | schema [--check] | check-size <file> <max-bytes> \
-             | check-commits <git log revisions> | mihomo-keys <mihomo checkout> | check-interop-peers | check-go \
+             | check-commits <git log revisions> | check-comments [git diff revisions] | mihomo-keys <mihomo checkout> | check-interop-peers | check-go \
              | test-h2 | test-vendor [crate...] | check-vendor-advisories | public-suffix | module-corpus | dist --target <triple> --out <dir> | bench [--quick|--full] [--base <rev>|--no-baseline] [--mihomo <path>] [concord-bench run options]"
                 .to_string(),
         ),

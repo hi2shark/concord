@@ -94,6 +94,17 @@ pub fn unmap(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// `unmap` on the address of a socket address; a native IPv6 address keeps its flow label and scope.
+pub fn unmap_socket(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(ip) => SocketAddr::new(IpAddr::V4(ip), v6.port()),
+            None => addr,
+        },
+        v4 => v4,
+    }
+}
+
 /// An IP4P record keeps an IPv4 address and port in `2001:0::/32`: the port is bytes 10 and 11, the
 /// address bytes 12 to 15.
 pub fn ip4p_target(addr: SocketAddr) -> Option<SocketAddr> {
@@ -264,6 +275,26 @@ mod tests {
             Address::new("example.com", 80).domain(),
             Some("example.com")
         );
+    }
+
+    #[test]
+    fn a_mapped_socket_address_becomes_ipv4_and_a_native_one_is_kept_whole() {
+        let mapped = SocketAddr::V6(std::net::SocketAddrV6::new(
+            std::net::Ipv4Addr::new(203, 0, 113, 9).to_ipv6_mapped(),
+            443,
+            0,
+            0,
+        ));
+        assert_eq!(unmap_socket(mapped), "203.0.113.9:443".parse().unwrap());
+        let scoped = SocketAddr::V6(std::net::SocketAddrV6::new(
+            "fe80::1".parse().unwrap(),
+            11010,
+            7,
+            3,
+        ));
+        assert_eq!(unmap_socket(scoped), scoped);
+        let v4: SocketAddr = "192.0.2.1:80".parse().unwrap();
+        assert_eq!(unmap_socket(v4), v4);
     }
 
     #[test]

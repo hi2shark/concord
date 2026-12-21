@@ -27,6 +27,8 @@ pub struct TunConfig {
     pub gso: Option<bool>,
     pub include_interface: Vec<String>,
     pub exclude_interface: Vec<String>,
+    pub include_mac_address: Vec<[u8; 6]>,
+    pub exclude_mac_address: Vec<[u8; 6]>,
     pub include_uid: Vec<u32>,
     pub exclude_uid: Vec<u32>,
     pub exclude_src_port: Vec<u16>,
@@ -39,6 +41,64 @@ pub struct TunConfig {
     /// Names of `ipcidr` rule providers.
     pub route_address_set: Vec<String>,
     pub route_exclude_address_set: Vec<String>,
+}
+
+const MAC_KEYS: [&str; 2] = ["include-mac-address", "exclude-mac-address"];
+
+#[derive(Default)]
+struct MacList {
+    addresses: Vec<[u8; 6]>,
+    has_long: bool,
+}
+
+// Go's net.ParseMAC accepts pairs, dotted groups of four and unbroken hex.
+fn mac_bytes(text: &str) -> Option<Vec<u8>> {
+    if !(12..=59).contains(&text.len()) {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let (width, separator) = match bytes.get(2) {
+        Some(&separator @ (b':' | b'-')) => (2, separator),
+        _ if bytes.get(4) == Some(&b'.') => (4, b'.'),
+        _ => {
+            return hex::decode(text)
+                .ok()
+                .filter(|v| matches!(v.len(), 6 | 8 | 20));
+        }
+    };
+    let mut digits = Vec::new();
+    for part in bytes.split(|b| *b == separator) {
+        if part.len() != width {
+            return None;
+        }
+        digits.extend_from_slice(part);
+    }
+    hex::decode(digits)
+        .ok()
+        .filter(|v| matches!(v.len(), 6 | 8 | 20))
+}
+
+fn mac_list(map: &Map, key: &str) -> Result<MacList> {
+    let mut list = MacList::default();
+    let Some(value) = map.get(key).filter(|v| !v.is_null()) else {
+        return Ok(list);
+    };
+    let values = value
+        .as_array()
+        .ok_or_else(|| ConfigError::new(format!("tun.{key} must be a list of MAC addresses")))?;
+    for (index, value) in values.iter().enumerate() {
+        let bytes = value.as_str().and_then(mac_bytes).ok_or_else(|| {
+            ConfigError::new(format!("invalid MAC address at tun.{key}[{index}]"))
+        })?;
+        if let Ok(address) = bytes.try_into() {
+            list.addresses.push(address);
+        } else {
+            list.has_long = true;
+        }
+    }
+    list.addresses.sort_unstable();
+    list.addresses.dedup();
+    Ok(list)
 }
 
 const SET_KEYS: [&str; 2] = ["route-address-set", "route-exclude-address-set"];
@@ -167,7 +227,7 @@ pub(crate) fn load(
     platform: Platform,
     report: &mut LoadReport,
 ) -> Result<TunConfig> {
-    let (tun, unusable) = fields.build(platform)?;
+    let (tun, unusable) = fields.build(raw.tun(), platform, report)?;
     for key in &unusable {
         let (kind, text) = invalid();
         report.add(Notice::ignored_key(kind, format!("tun.{key}"), text));
@@ -176,7 +236,9 @@ pub(crate) fn load(
         if !asks_for_something(value) {
             continue;
         }
-        if keys::TUN.of(key) == Some(Tier::T2) {
+        if keys::TUN.of(key) == Some(Tier::T2)
+            || (MAC_KEYS.contains(&key.as_str()) && !tun.filters_mac(platform))
+        {
             report.add(ignored(key, value, raw, &tun));
         } else if let Some(notice) =
             redirect_key(key, value, &tun, unusable.contains(&key.as_str()))
@@ -250,13 +312,17 @@ fn ignored(key: &str, value: &Value, raw: &RawConfig, tun: &TunConfig) -> Notice
 }
 
 impl TunConfig {
+    fn filters_mac(&self, platform: Platform) -> bool {
+        self.enable && self.auto_route && self.auto_redirect && platform == Platform::Linux
+    }
+
     pub fn from_map(map: &Map) -> Result<TunConfig> {
         Ok(Self::decode(map, Platform::TARGET)?.0)
     }
 
     fn decode(map: &Map, platform: Platform) -> Result<(TunConfig, Vec<&'static str>)> {
         let fields = TunFields::decode(map, true).map_err(|err| err.within("tun"))?;
-        fields.build(platform)
+        fields.build(map, platform, &mut LoadReport::default())
     }
 }
 
@@ -334,7 +400,12 @@ impl TunFields {
         })
     }
 
-    fn build(self, platform: Platform) -> Result<(TunConfig, Vec<&'static str>)> {
+    fn build(
+        self,
+        map: &Map,
+        platform: Platform,
+        report: &mut LoadReport,
+    ) -> Result<(TunConfig, Vec<&'static str>)> {
         let within = |err: ConfigError| err.within("tun");
         if let Some(err) = self.deferred {
             return Err(within(err));
@@ -343,7 +414,7 @@ impl TunFields {
         let redirect = self.redirect.build(runs).map_err(within)?;
         let [input_mark, output_mark, fallback_rule_index] = redirect.numbers;
         let [route_address_set, route_exclude_address_set] = redirect.sets;
-        let tun = TunConfig {
+        let mut tun = TunConfig {
             auto_redirect_input_mark: input_mark,
             auto_redirect_output_mark: output_mark,
             auto_redirect_iproute2_fallback_rule_index: fallback_rule_index,
@@ -351,6 +422,23 @@ impl TunFields {
             route_exclude_address_set,
             ..self.rest
         };
+        if tun.filters_mac(platform) {
+            for (key, slot) in MAC_KEYS
+                .into_iter()
+                .zip([&mut tun.include_mac_address, &mut tun.exclude_mac_address])
+            {
+                let list = mac_list(map, key).map_err(within)?;
+                if list.has_long {
+                    let message = if key == "include-mac-address" && list.addresses.is_empty() {
+                        "8- and 20-byte addresses are ignored, so capture is wider than configured"
+                    } else {
+                        "8- and 20-byte addresses are ignored because Ethernet addresses have six bytes"
+                    };
+                    report.warn(Cause::TunCapture, format!("tun.{key}"), message);
+                }
+                *slot = list.addresses;
+            }
+        }
         Ok((tun, redirect.unusable))
     }
 }

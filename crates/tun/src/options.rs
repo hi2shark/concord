@@ -1,5 +1,6 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -151,6 +152,8 @@ pub struct TunOptions {
     pub route_exclude_address: Vec<Prefix>,
     pub include_interface: Vec<String>,
     pub exclude_interface: Vec<String>,
+    pub include_mac_address: Vec<[u8; 6]>,
+    pub exclude_mac_address: Vec<[u8; 6]>,
     pub include_uid: Vec<IdRange>,
     pub exclude_uid: Vec<IdRange>,
     pub exclude_src_port: Vec<IdRange>,
@@ -166,12 +169,29 @@ pub struct TunOptions {
     pub iproute2_rule_index: u32,
     /// Desktop Linux, on a device this crate creates.
     pub auto_redirect: Option<crate::Redirect>,
-    pub max_tcp_flows: usize,
+    pub limits: StackLimits,
     /// Absolute path of `wintun.dll`; the default is the copy compiled into the core.
     pub wintun_path: Option<PathBuf>,
 }
 
 pub(crate) const UDP_TIMEOUT: Duration = Duration::from_secs(300);
+
+pub(crate) const UDP_FLOWS: usize = 16_384;
+
+pub use concord_netstack::TcpBufferCeilings;
+
+/// What a host holds the userspace stack to. A field it leaves unset keeps the stack's own value.
+/// Flows and chunks are totals over the device's queues.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StackLimits {
+    pub tcp_flows: Option<NonZeroUsize>,
+    /// Sources the reply table remembers.
+    pub udp_flows: Option<NonZeroUsize>,
+    /// Per connection.
+    pub tcp_buffers: Option<TcpBufferCeilings>,
+    /// Free packet chunks kept for reuse.
+    pub pool_chunks: Option<usize>,
+}
 
 impl Default for TunOptions {
     fn default() -> Self {
@@ -186,6 +206,8 @@ impl Default for TunOptions {
             route_exclude_address: Vec::new(),
             include_interface: Vec::new(),
             exclude_interface: Vec::new(),
+            include_mac_address: Vec::new(),
+            exclude_mac_address: Vec::new(),
             include_uid: Vec::new(),
             exclude_uid: Vec::new(),
             exclude_src_port: Vec::new(),
@@ -197,26 +219,27 @@ impl Default for TunOptions {
             iproute2_table_index: 2022,
             iproute2_rule_index: 9000,
             auto_redirect: None,
-            max_tcp_flows: concord_netstack::StackConfig::default().max_connections,
+            limits: StackLimits::default(),
             wintun_path: None,
         }
     }
 }
 
 impl TunOptions {
-    pub(crate) fn effective_mtu(&self) -> usize {
-        (self.mtu as usize).clamp(576, 65_535)
+    pub fn mac_filter_warning(&self) -> Option<&'static str> {
+        if !self.include_mac_address.is_empty() {
+            Some(
+                "[TUN] include-mac-address is inactive without auto-redirect, so capture is wider than configured",
+            )
+        } else if !self.exclude_mac_address.is_empty() {
+            Some("[TUN] exclude-mac-address is inactive without auto-redirect")
+        } else {
+            None
+        }
     }
 
-    /// A macOS utun is named by its kernel unit, so any other name is left for the kernel to pick,
-    /// as mihomo picks one itself.
-    #[cfg(not(target_os = "android"))]
-    pub(crate) fn device_name(&self, os: crate::route::Os) -> Option<&str> {
-        let name = self.device.as_deref().filter(|name| !name.is_empty())?;
-        let named_by_unit = name
-            .strip_prefix("utun")
-            .is_some_and(|unit| !unit.is_empty() && unit.bytes().all(|byte| byte.is_ascii_digit()));
-        (os != crate::route::Os::MacOs || named_by_unit).then_some(name)
+    pub(crate) fn effective_mtu(&self) -> usize {
+        (self.mtu as usize).clamp(576, 65_535)
     }
 
     pub(crate) fn inet4_broadcast(&self) -> Option<IpAddr> {
@@ -244,6 +267,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mac_warning_on_redirect_failure_names_wider_capture_for_include() {
+        let mut options = TunOptions::default();
+        assert_eq!(options.mac_filter_warning(), None);
+        options.exclude_mac_address.push([1; 6]);
+        assert!(options.mac_filter_warning().unwrap().contains("exclude"));
+        options.include_mac_address.push([2; 6]);
+        assert!(options.mac_filter_warning().unwrap().contains("wider"));
+    }
+
+    #[test]
     fn parse_and_mask() {
         let p = Prefix::parse("198.18.0.1/30").unwrap();
         assert_eq!(p.masked().to_string(), "198.18.0.0/30");
@@ -254,24 +287,6 @@ mod tests {
         assert_eq!(Prefix::parse("10.0.0.1").unwrap().len(), 32);
         assert!(Prefix::parse("10.0.0.1/33").is_none());
         assert!(Prefix::parse("nope").is_none());
-    }
-
-    #[test]
-    #[cfg(not(target_os = "android"))]
-    fn macos_leaves_a_name_that_is_not_a_utun_unit_to_the_kernel() {
-        use crate::route::Os;
-
-        let named = |device: &str| TunOptions {
-            device: Some(device.to_owned()),
-            ..TunOptions::default()
-        };
-        for name in ["FlClash", "utun", "utunX", "Meta", "utun-1"] {
-            assert_eq!(named(name).device_name(Os::MacOs), None, "{name}");
-            assert_eq!(named(name).device_name(Os::Linux), Some(name), "{name}");
-        }
-        assert_eq!(named("utun7").device_name(Os::MacOs), Some("utun7"));
-        assert_eq!(named("").device_name(Os::Windows), None);
-        assert_eq!(TunOptions::default().device_name(Os::MacOs), None);
     }
 
     #[test]

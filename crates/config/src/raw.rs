@@ -222,7 +222,7 @@ fn unsupported(section: &str, key: &str) -> Notice {
 }
 
 impl RawConfig {
-    fn bare() -> RawConfig {
+    pub(crate) fn bare() -> RawConfig {
         RawConfig {
             general: keys::general_defaults(),
             proxies: Vec::new(),
@@ -379,7 +379,7 @@ impl RawConfig {
         Ok(raw)
     }
 
-    fn section(&mut self, name: &str, value: Value) -> Result<()> {
+    pub(crate) fn section(&mut self, name: &str, value: Value) -> Result<()> {
         let user = expect_map(value, name)?;
         let (slot, defaults) = match name {
             "dns" => (&mut self.dns, keys::dns_defaults()),
@@ -656,13 +656,11 @@ mod tests {
 
     #[test]
     fn an_unsupported_key_left_empty_is_not_worth_a_warning() {
-        let empty = "external-ui: \"\"\nexternal-controller-tls: \"\"\ntun:\n  dns-mode: \"\"\nsniffer:\n  sniffing: null\n  port-whitelist: []\n";
+        let empty = "external-ui-url: \"\"\nexternal-controller-tls: \"\"\ntun:\n  dns-mode: \"\"\nsniffer:\n  sniffing: null\n  port-whitelist: []\n";
         assert!(loaded_warnings(empty).is_empty());
-        let set = "external-ui: ui\ntun:\n  endpoint-independent-nat: true\n";
-        #[cfg(not(feature = "external-ui"))]
+        let set =
+            "external-ui-url: https://a.test/ui.zip\ntun:\n  endpoint-independent-nat: true\n";
         assert_eq!(loaded_warnings(set).len(), 2);
-        #[cfg(feature = "external-ui")]
-        assert_eq!(loaded_warnings(set).len(), 1);
     }
 
     #[test]

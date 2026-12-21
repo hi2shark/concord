@@ -301,9 +301,7 @@ impl Host for Bridge {
         }
         // Guarantees driver wakeup even if inline RX panics before FFI catches the unwind.
         let _wake = NotifyOnDrop(&self.readable);
-        if (INLINE_RX_SUPPORTED || cfg!(test))
-            && let Some(borrow) = self.inline.try_borrow()
-        {
+        if INLINE_RX_SUPPORTED && let Some(borrow) = self.inline.try_borrow() {
             #[cfg(test)]
             if let Some(hook) = self.before_inline.get() {
                 hook();
@@ -874,6 +872,9 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stop_stack_waits_for_bridge_readable_borrow_and_never_drops_stack_on_callback_thread()
     {
+        if !INLINE_RX_SUPPORTED {
+            return;
+        }
         use std::sync::atomic::{AtomicBool, AtomicUsize};
         use std::sync::mpsc as std_mpsc;
 
@@ -1144,6 +1145,9 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn tunnel_drop_is_nonblocking_during_inline_borrow_and_defers_cleanup_f239() {
+        if !INLINE_RX_SUPPORTED {
+            return;
+        }
         use std::sync::atomic::AtomicBool;
         use std::sync::mpsc as std_mpsc;
 
@@ -1173,9 +1177,6 @@ pub(crate) mod tests {
             &tracked.tasks,
             &launch_stop,
         );
-        if !INLINE_RX_SUPPORTED {
-            assert!(bridge.attach_inline(tunnel.stack.clone()));
-        }
         assert!(!bridge.is_inline_idle());
 
         let b_cb = bridge.clone();
@@ -1622,6 +1623,9 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn concurrent_inline_borrows_panic_unwind_and_idle_seal_f265() {
+        if !INLINE_RX_SUPPORTED {
+            return;
+        }
         use std::sync::atomic::AtomicUsize;
         use std::sync::mpsc as std_mpsc;
 
@@ -1659,10 +1663,7 @@ pub(crate) mod tests {
             &tracked.tasks,
             &launch_stop,
         );
-        let tunnel = active.tunnel().clone();
-        if !INLINE_RX_SUPPORTED {
-            assert!(bridge.attach_inline(tunnel.stack.clone()));
-        }
+        let _tunnel = active.tunnel().clone();
         assert!(!bridge.is_inline_idle());
 
         let b1 = bridge.clone();
@@ -1712,6 +1713,9 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn production_teardown_timeout_racing_last_borrow_still_stops_and_closes_rx_f265() {
+        if !INLINE_RX_SUPPORTED {
+            return;
+        }
         use std::sync::mpsc as std_mpsc;
 
         let tracked = crate::testing::Tracked::new();
@@ -1737,9 +1741,6 @@ pub(crate) mod tests {
             &tracked.tasks,
             &launch_stop,
         );
-        if !INLINE_RX_SUPPORTED {
-            assert!(bridge.attach_inline(active.tunnel().stack.clone()));
-        }
 
         let (cb_done_tx, cb_done_rx) = std_mpsc::sync_channel(1);
         let b_cb = bridge.clone();
@@ -1781,6 +1782,9 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn concurrent_inline_callbacks_drain_and_allow_a_new_stack() {
+        if !INLINE_RX_SUPPORTED {
+            return;
+        }
         use std::sync::atomic::AtomicUsize;
         use std::sync::mpsc as std_mpsc;
 
@@ -1818,9 +1822,6 @@ pub(crate) mod tests {
             &tracked.tasks,
             &launch_stop,
         );
-        if !INLINE_RX_SUPPORTED {
-            assert!(bridge.attach_inline(active1.tunnel().stack.clone()));
-        }
 
         let b1 = bridge.clone();
         let t1 = std::thread::spawn(move || b1.readable());
@@ -1868,9 +1869,6 @@ pub(crate) mod tests {
             &tracked.tasks,
             &launch_stop,
         );
-        if !INLINE_RX_SUPPORTED {
-            assert!(bridge.attach_inline(active2.tunnel().stack.clone()));
-        }
         assert!(
             tokio::time::timeout(
                 Duration::from_secs(2),
@@ -1885,6 +1883,9 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn active_stack_teardown_drop_mid_wait_triggers_stop_on_drop_even_with_held_tunnel() {
+        if !INLINE_RX_SUPPORTED {
+            return;
+        }
         use std::sync::mpsc as std_mpsc;
 
         let tracked = crate::testing::Tracked::new();
@@ -1915,9 +1916,6 @@ pub(crate) mod tests {
         );
         // Keep an external Arc<Tunnel> alive so Tunnel::drop cannot fire; only StopOnDrop can.
         let held_tunnel = active.tunnel().clone();
-        if !INLINE_RX_SUPPORTED {
-            assert!(bridge.attach_inline(held_tunnel.stack.clone()));
-        }
 
         let b_cb = bridge.clone();
         let cb_thread = std::thread::spawn(move || b_cb.readable());

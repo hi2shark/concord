@@ -393,7 +393,10 @@ fn tls_options(opts: &NowhereOpts, ctx: &BuildCtx) -> TlsOptions {
     }
 }
 
-fn transport(opts: &NowhereOpts) -> Arc<quinn::TransportConfig> {
+fn transport(
+    opts: &NowhereOpts,
+    limit: Option<concord_common::QuicWindowLimit>,
+) -> Arc<quinn::TransportConfig> {
     let mut value = Transport {
         stream_window: STREAM_WINDOW,
         conn_window: INITIAL_CONN_WINDOW,
@@ -415,6 +418,7 @@ fn transport(opts: &NowhereOpts) -> Arc<quinn::TransportConfig> {
                 opts.cwnd
             },
         ),
+        limit,
     };
     if opts.morph {
         value.mtu_discovery_upper_bound = Some(MTU_UPPER_BOUND - 12);
@@ -475,7 +479,7 @@ fn build_shared(def: &ProxyDef, opts: &NowhereOpts, ctx: &BuildCtx) -> Result<Sh
             opts.sni.clone()
         }),
         crypto,
-        transport: LinkTransport::Fixed(transport(opts)),
+        transport: LinkTransport::Fixed(transport(opts, ctx.quic_windows)),
         obfs: ObfsSpec::None,
         hop: None,
         socket_wrap,

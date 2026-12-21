@@ -62,10 +62,11 @@ fn harness(opts: SingMuxOptions, server_padding: bool) -> Harness {
         })
     };
     Harness {
-        client: SingMuxClient::new(
+        client: SingMuxClient::with_windows(
             opts,
             dial,
             Tasks::current(Default::default(), Default::default()),
+            None,
         ),
         requests,
         sessions,

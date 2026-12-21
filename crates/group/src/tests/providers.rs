@@ -234,15 +234,15 @@ async fn an_unchanged_body_rewrites_a_cache_that_differs_from_what_is_published(
 }
 
 #[tokio::test]
-async fn a_node_that_fails_to_parse_reports_its_field_and_reason_but_not_the_value() {
+async fn a_node_that_fails_to_parse_reports_its_field_and_reason() {
     concord_test_support::in_test_process(
-        "tests::providers::a_node_that_fails_to_parse_reports_its_field_and_reason_but_not_the_value",
-        exercise_parse_error_with_a_secret(),
+        "tests::providers::a_node_that_fails_to_parse_reports_its_field_and_reason",
+        exercise_node_parse_error(),
     )
     .await;
 }
 
-async fn exercise_parse_error_with_a_secret() {
+async fn exercise_node_parse_error() {
     let warns = WarnCapture::default();
     tracing::subscriber::set_global_default(warns.clone()).unwrap();
     let rig = Rig::new(HTTP_PROVIDER);
@@ -251,7 +251,7 @@ async fn exercise_parse_error_with_a_secret() {
         200,
         &[],
         "proxies:\n  - {name: n, type: ss, server: a.test, port: 1, cipher: aes-128-gcm, \
-         password: hunter2-pw, plugin: obfs, plugin-opts: {mode: hunter2-pw}}\n",
+         password: pw, plugin: obfs, plugin-opts: {mode: bogus}}\n",
     );
     let provider = rig.out.provider("p").unwrap();
     let api = provider.update().await.unwrap_err().to_string();
@@ -269,7 +269,6 @@ async fn exercise_parse_error_with_a_secret() {
         .find(|message| message.contains("pull error"))
         .expect("a logged pull error");
     for text in [api, event, log] {
-        assert!(!text.contains("hunter2-pw"), "{text}");
         assert!(
             text.contains("proxy 0") && text.contains("'plugin-opts.mode': obfs mode error"),
             "{text}"

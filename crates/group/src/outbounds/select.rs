@@ -20,6 +20,12 @@ pub enum SelectError {
     NoProxy,
 }
 
+/// A pick checked against the groups in force and not yet stored.
+pub struct Prepared {
+    target: Arc<Group>,
+    proxy: String,
+}
+
 pub struct Staged {
     target: Arc<Group>,
     proxy: String,
@@ -63,12 +69,14 @@ impl Outbounds {
         Ok(self.settle_selection(staged))
     }
 
-    /// Stores the pick, as mihomo's `Set` does before it tests a fallback
-    /// member (`fallback.go:139-145`); `settle_selection` tells whether routing
-    /// moved once `probe_selection` has run. A fallback member believed dead is
-    /// marked under test before it is stored, so routing in between cannot drop
-    /// the pick before the test decides.
+    /// [`Self::prepare_selection`] and [`Self::publish_selection`] at once.
     pub fn stage_selection(&self, group: &str, proxy: &str) -> Result<Staged, SelectError> {
+        Ok(self.publish_selection(self.prepare_selection(group, proxy)?))
+    }
+
+    /// Checks that `proxy` may be picked in `group`, or cleared when empty, and changes
+    /// nothing: the pick and the pending one stand until [`Self::publish_selection`].
+    pub fn prepare_selection(&self, group: &str, proxy: &str) -> Result<Prepared, SelectError> {
         let target = match self.lookup(group) {
             Some(Found::Node(Node::Group(target))) => target,
             Some(_) => return Err(SelectError::NotSelectable),
@@ -77,42 +85,55 @@ impl Outbounds {
         if !target.is_selectable() {
             return Err(SelectError::NotSelectable);
         }
+        if !proxy.is_empty() && !target.lists(&target.members(), proxy) {
+            return Err(SelectError::NoProxy);
+        }
+        Ok(Prepared {
+            target,
+            proxy: proxy.to_string(),
+        })
+    }
+
+    /// Stores the pick, as mihomo's `Set` does before it tests a fallback
+    /// member (`fallback.go:139-145`); `settle_selection` tells whether routing
+    /// moved once `probe_selection` has run. A fallback member believed dead is
+    /// marked under test before it is stored, so routing in between cannot drop
+    /// the pick before the test decides.
+    pub fn publish_selection(&self, prepared: Prepared) -> Staged {
+        let Prepared { target, proxy } = prepared;
+        let group = target.name();
         let before = target.now(&dummy_flow(Address::new("", 0), Network::Tcp));
         let store = &self.shared.selections;
         let mut probing = None;
+        target.cancel_pending_pick();
         if proxy.is_empty() {
-            target.cancel_pending_pick();
             if matches!(target.policy(), Policy::Select { .. }) {
                 store.set(group, "");
             } else {
                 store.remove(group);
             }
         } else {
-            let members = target.members();
-            if !target.lists(&members, proxy) {
-                return Err(SelectError::NoProxy);
-            }
-            target.cancel_pending_pick();
             if matches!(target.policy(), Policy::Fallback)
-                && members
-                    .find(proxy)
+                && target
+                    .members()
+                    .find(&proxy)
                     .is_some_and(|node| !node.health().alive_for(target.url()))
             {
-                probing = Some(store.probing(target.name()));
+                probing = Some(store.probing(group));
             }
-            store.set(group, proxy);
+            store.set(group, &proxy);
         }
         // A pin moves when a smart group next changes by itself. Woken here, the background refresher still
         // looks again when the caller drops the request before `settle_selection`.
         if target.is_smart() {
             self.shared.request_refresh();
         }
-        Ok(Staged {
+        Staged {
             target,
-            proxy: proxy.to_string(),
+            proxy,
             before,
             probing,
-        })
+        }
     }
 
     /// A fallback member believed dead is tested before traffic is routed to

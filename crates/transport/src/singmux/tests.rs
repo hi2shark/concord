@@ -5,7 +5,7 @@ use concord_common::sync::lock;
 use concord_common::{Address, BoxStream};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, duplex};
 
-use super::h2mux::client_builder;
+use super::h2mux::client_builder_within;
 use super::padding::{encode_request, padding_conn, protocol_conn};
 use super::wire::{MuxStreamKind, client_stream, encode_stream_request};
 use super::{MuxDialFn, MuxProtocol, SingMuxClient, SingMuxOptions};
@@ -217,7 +217,7 @@ async fn h2mux_advertises_the_sing_mux_frame_size_and_go_connection_window() {
     let (near, mut far) = duplex(1 << 16);
     let observed = tokio::spawn(async move { crate::h2io::tests::client_settings(&mut far).await });
     let io = Box::new(near) as BoxStream;
-    let (sender, conn) = client_builder()
+    let (sender, conn) = client_builder_within(None)
         .handshake::<_, bytes::Bytes>(io)
         .await
         .unwrap();
@@ -246,10 +246,11 @@ async fn a_closed_client_dials_a_new_session_for_the_next_stream() {
         protocol: MuxProtocol::Smux,
         ..SingMuxOptions::default()
     };
-    let client = SingMuxClient::new(
+    let client = SingMuxClient::with_windows(
         options,
         dial,
         concord_common::Tasks::current(Default::default(), Default::default()),
+        None,
     );
     let target = Address::new("1.2.3.4", 80);
     client
@@ -317,10 +318,11 @@ async fn h2mux_opens_another_session_at_peer_stream_limit() {
         max_streams: 10,
         ..SingMuxOptions::default()
     };
-    let client = SingMuxClient::new(
+    let client = SingMuxClient::with_windows(
         options,
         dial,
         concord_common::Tasks::current(Default::default(), Default::default()),
+        None,
     );
     let target = Address::new("1.2.3.4", 80);
     let mut streams = Vec::new();
@@ -425,10 +427,11 @@ async fn h2mux_evicts_a_session_whose_h2_streams_lock_is_poisoned() {
         max_streams: 10,
         ..SingMuxOptions::default()
     };
-    let client = SingMuxClient::new(
+    let client = SingMuxClient::with_windows(
         options,
         dial,
         concord_common::Tasks::current(Default::default(), Default::default()),
+        None,
     );
     let target = Address::new("1.2.3.4", 80);
     let mut first = client
@@ -520,10 +523,11 @@ async fn reusable_session_offer_does_not_wait_on_a_dial() {
         min_streams: 1,
         ..SingMuxOptions::default()
     };
-    let client = SingMuxClient::new(
+    let client = SingMuxClient::with_windows(
         options,
         dial,
         concord_common::Tasks::current(Default::default(), Default::default()),
+        None,
     );
     let target = Address::new("1.2.3.4", 80);
 

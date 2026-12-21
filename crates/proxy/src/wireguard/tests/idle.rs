@@ -84,12 +84,13 @@ async fn memory_pair(
         outgoing: to_server,
         peer: server_address,
     });
-    let wired = Stack::start(
+    let wired = Stack::start_within(
         &StackConfig {
             addrs: vec![SERVER_TUNNEL_IP.into()],
             mtu: 1408,
             gso: false,
         },
+        None,
         &test_tasks(),
     );
     wired.stack.serve_tcp_echo(7);

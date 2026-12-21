@@ -78,7 +78,7 @@ async fn boot() -> Rig {
     let bus = EventBus::new();
     let engine = Engine::new(EngineConfig {
         sink: bus.clone(),
-        android: false,
+        host: concord_engine::HostProfile::native(),
         platform: Arc::new(NativePlatform::new()),
     });
     let control = Control::new(engine.clone(), bus, ControlOptions::default());

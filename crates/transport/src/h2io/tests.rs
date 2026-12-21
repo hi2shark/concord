@@ -53,7 +53,7 @@ async fn client_slot_reports_dead_for_poisoned_sender_even_before_activity_ends(
             while conn.accept().await.is_some() {}
         }
     });
-    let (mut sender, conn) = handshake_split(&client_builder(), Box::new(near))
+    let (mut sender, conn) = handshake_split(&client_builder_within(None), Box::new(near))
         .await
         .unwrap();
     let driver = tokio::spawn(conn);
@@ -79,7 +79,7 @@ async fn client_slot_reports_dead_for_poisoned_sender_even_before_activity_ends(
 #[tokio::test]
 async fn initial_and_unadvertised_peer_stream_limits_match_go() {
     let (near, mut far) = duplex(1 << 16);
-    let (sender, conn) = handshake_split(&client_builder(), Box::new(near))
+    let (sender, conn) = handshake_split(&client_builder_within(None), Box::new(near))
         .await
         .unwrap();
     assert_eq!(sender_max_streams(&sender), Some(INITIAL_MAX_SEND_STREAMS));
@@ -266,7 +266,7 @@ async fn a_held_value_drops_once_after_both_halves_are_gone() {
             let _ = respond.send_response(http::Response::new(()), true);
         }
     });
-    let (mut sender, conn) = client_builder().handshake(client).await.unwrap();
+    let (mut sender, conn) = client_builder_within(None).handshake(client).await.unwrap();
     tokio::spawn(conn);
     let (response, send) = sender.send_request(http::Request::new(()), false).unwrap();
     let runs = Arc::new(AtomicUsize::new(0));
@@ -286,7 +286,10 @@ async fn client_builder_advertises_the_reference_frame_size_and_windows() {
     let (near, mut far) = duplex(1 << 16);
     let observed = tokio::spawn(async move { client_settings(&mut far).await });
     let io = Box::new(near) as BoxStream;
-    let (sender, conn) = client_builder().handshake::<_, Bytes>(io).await.unwrap();
+    let (sender, conn) = client_builder_within(None)
+        .handshake::<_, Bytes>(io)
+        .await
+        .unwrap();
     let driver = tokio::spawn(conn);
     let (settings, update) = observed.await.unwrap();
     assert_eq!(settings.get(&2), Some(&0));
@@ -294,6 +297,22 @@ async fn client_builder_advertises_the_reference_frame_size_and_windows() {
     assert_eq!(settings.get(&5), Some(&(1 << 20)));
     assert_eq!(settings.get(&6), Some(&(10 << 20)));
     assert_eq!(update, 1 << 30);
+    drop(sender);
+    driver.abort();
+}
+
+#[tokio::test]
+async fn client_builder_advertises_no_more_than_its_window_limit() {
+    let limit = concord_common::H2WindowLimit::new(512 << 10, 4 << 20).unwrap();
+    let (near, mut far) = duplex(1 << 16);
+    let observed = tokio::spawn(async move { client_settings(&mut far).await });
+    let io = Box::new(near) as BoxStream;
+    let builder = client_builder_within(Some(limit));
+    let (sender, conn) = builder.handshake::<_, Bytes>(io).await.unwrap();
+    let driver = tokio::spawn(conn);
+    let (settings, update) = observed.await.unwrap();
+    assert_eq!(settings.get(&4), Some(&(512 << 10)));
+    assert_eq!(update, (4 << 20) - 65_535);
     drop(sender);
     driver.abort();
 }
@@ -327,7 +346,10 @@ async fn h2_reader_drains_ready_frames_in_one_read_and_keeps_tail() {
         send.send_data(Bytes::from_static(b"cccc"), false).unwrap();
         while conn.accept().await.is_some() {}
     });
-    let (mut sender, conn) = client_builder().handshake::<_, Bytes>(near).await.unwrap();
+    let (mut sender, conn) = client_builder_within(None)
+        .handshake::<_, Bytes>(near)
+        .await
+        .unwrap();
     let driver = tokio::spawn(conn);
     let (response, _send) = sender.send_request(http::Request::new(()), true).unwrap();
     let response = response.await.unwrap();
@@ -374,7 +396,10 @@ async fn h2_reader_drop_releases_unread_pending_capacity() {
         send.send_data(Bytes::from_static(b"cccc"), false).unwrap();
         while conn.accept().await.is_some() {}
     });
-    let (mut sender, conn) = client_builder().handshake::<_, Bytes>(near).await.unwrap();
+    let (mut sender, conn) = client_builder_within(None)
+        .handshake::<_, Bytes>(near)
+        .await
+        .unwrap();
     let driver = tokio::spawn(conn);
     let (response, _send) = sender.send_request(http::Request::new(()), false).unwrap();
     let response = response.await.unwrap();
@@ -410,7 +435,10 @@ async fn h2_reader_ended_releases_unread_pending_capacity() {
         send.send_data(Bytes::from_static(b"cccc"), false).unwrap();
         while conn.accept().await.is_some() {}
     });
-    let (mut sender, conn) = client_builder().handshake::<_, Bytes>(near).await.unwrap();
+    let (mut sender, conn) = client_builder_within(None)
+        .handshake::<_, Bytes>(near)
+        .await
+        .unwrap();
     let driver = tokio::spawn(conn);
     let (response, _send) = sender.send_request(http::Request::new(()), false).unwrap();
     let response = response.await.unwrap();
@@ -449,7 +477,10 @@ async fn h2_reader_preserves_eof_after_partial_drain() {
         send.send_data(Bytes::from_static(b"!"), true).unwrap();
         while conn.accept().await.is_some() {}
     });
-    let (mut sender, conn) = client_builder().handshake::<_, Bytes>(near).await.unwrap();
+    let (mut sender, conn) = client_builder_within(None)
+        .handshake::<_, Bytes>(near)
+        .await
+        .unwrap();
     let driver = tokio::spawn(conn);
     let (response, _send) = sender.send_request(http::Request::new(()), true).unwrap();
     let response = response.await.unwrap();
@@ -501,7 +532,10 @@ async fn h2_reader_preserves_error_after_partial_drain() {
             }
         }
     });
-    let (mut sender, conn) = client_builder().handshake::<_, Bytes>(near).await.unwrap();
+    let (mut sender, conn) = client_builder_within(None)
+        .handshake::<_, Bytes>(near)
+        .await
+        .unwrap();
     let driver = tokio::spawn(conn);
     let (response, _send) = sender.send_request(http::Request::new(()), true).unwrap();
     let response = response.await.unwrap();
@@ -574,7 +608,7 @@ async fn a_silent_peer_is_dropped_though_streams_keep_opening() {
         let _silent: Result<h2::server::Connection<_, Bytes>, _> = h2::server::handshake(far).await;
         std::future::pending::<()>().await;
     });
-    let (_send, conn) = handshake_split(&client_builder(), Box::new(near))
+    let (_send, conn) = handshake_split(&client_builder_within(None), Box::new(near))
         .await
         .unwrap();
     let activity = Activity::new();
@@ -600,7 +634,7 @@ async fn a_peer_that_answers_pings_stays_up() {
         };
         while conn.accept().await.is_some() {}
     });
-    let (_send, conn) = handshake_split(&client_builder(), Box::new(near))
+    let (_send, conn) = handshake_split(&client_builder_within(None), Box::new(near))
         .await
         .unwrap();
     let activity = Activity::new();
@@ -634,9 +668,10 @@ async fn a_peer_that_only_sends_window_updates_is_not_pinged_to_death() {
         }
     });
     let tasks = concord_common::Tasks::current(Default::default(), Default::default());
-    let (_sender, activity) = checked_handshake(&client_builder(), Box::new(near), &tasks)
-        .await
-        .unwrap();
+    let (_sender, activity) =
+        checked_handshake(&client_builder_within(None), Box::new(near), &tasks)
+            .await
+            .unwrap();
     for _ in 0..8 {
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         activity.before_stream();
@@ -684,7 +719,7 @@ async fn a_tunnel_without_half_close_sends_its_writes_then_resets_the_stream() {
 async fn a_split_tunnel_without_half_close_sends_its_writes_then_resets_the_stream() {
     let (near, far) = duplex(1 << 16);
     let server = tokio::spawn(holding_server(far));
-    let (sender, conn) = handshake_split(&client_builder(), Box::new(near))
+    let (sender, conn) = handshake_split(&client_builder_within(None), Box::new(near))
         .await
         .unwrap();
     tokio::spawn(conn);
@@ -799,7 +834,7 @@ impl tokio::io::AsyncWrite for WriteLog {
 async fn split_handshake_writes_preface_settings_and_window_update_at_once() {
     let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
     let (near, _far) = duplex(1 << 16);
-    let (_sender, _conn) = client_builder()
+    let (_sender, _conn) = client_builder_within(None)
         .handshake_split::<_, _, Bytes>(near, WriteLog(writes.clone()))
         .await
         .unwrap();
@@ -848,7 +883,7 @@ fn ends_with_reset(frames: &[RawFrame]) -> bool {
 async fn tunnel_end(written: usize) -> Vec<RawFrame> {
     let (near, far) = duplex(1 << 20);
     let frames = tokio::spawn(raw_frames(far, ends_with_reset));
-    let (mut sender, conn) = handshake_split(&client_builder(), Box::new(near))
+    let (mut sender, conn) = handshake_split(&client_builder_within(None), Box::new(near))
         .await
         .unwrap();
     tokio::spawn(conn);
@@ -924,7 +959,7 @@ async fn connect_headers(builder: &h2::client::Builder) -> Vec<(u8, Vec<u8>)> {
 
 #[tokio::test]
 async fn a_request_carries_its_priority_and_raw_values_where_huffman_is_longer() {
-    let headers = connect_headers(&client_builder()).await;
+    let headers = connect_headers(&client_builder_within(None)).await;
     for (flags, payload) in &headers {
         assert_eq!(*flags, 0x4 | 0x20);
         assert_eq!(payload[..5], [0x80, 0, 0, 0, 73]);
@@ -934,10 +969,10 @@ async fn a_request_carries_its_priority_and_raw_values_where_huffman_is_longer()
 
 #[tokio::test]
 async fn pseudo_headers_other_than_authority_can_stay_out_of_the_dynamic_table() {
-    let indexed = connect_headers(&client_builder()).await;
+    let indexed = connect_headers(&client_builder_within(None)).await;
     assert_eq!(indexed[0].1[5], 0x42);
     assert!(indexed[1].1[5] & 0x80 != 0);
-    let mut builder = client_builder();
+    let mut builder = client_builder_within(None);
     builder.index_pseudo_headers(false);
     let literal = connect_headers(&builder).await;
     for (_, payload) in &literal {
@@ -1006,9 +1041,14 @@ async fn a_ping_waits_a_full_interval_after_the_last_frame_read() {
     let peer = tokio::spawn(silent_after_a_window_update(far));
     let tasks = concord_common::Tasks::current(Default::default(), Default::default());
     let interval = Some(Duration::from_secs(30));
-    let (_sender, _) = spawn_handshake(&client_builder(), Box::new(near), &tasks, interval)
-        .await
-        .unwrap();
+    let (_sender, _) = spawn_handshake(
+        &client_builder_within(None),
+        Box::new(near),
+        &tasks,
+        interval,
+    )
+    .await
+    .unwrap();
     assert_eq!(peer.await.unwrap(), (32, 47));
 }
 
@@ -1017,9 +1057,14 @@ async fn reset_and_close_each_wake_the_ping_driver() {
     let (near, mut far) = duplex(1 << 16);
     let tasks = concord_common::Tasks::current(Default::default(), Default::default());
     let interval = Some(Duration::from_secs(30));
-    let (_sender, activity) = spawn_handshake(&client_builder(), Box::new(near), &tasks, interval)
-        .await
-        .unwrap();
+    let (_sender, activity) = spawn_handshake(
+        &client_builder_within(None),
+        Box::new(near),
+        &tasks,
+        interval,
+    )
+    .await
+    .unwrap();
     far.write_all(&SETTINGS).await.unwrap();
     far.read_exact(&mut [0; 24]).await.unwrap();
     while !matches!(read_raw_frame(&mut far).await.unwrap(), (4, 1, _)) {}

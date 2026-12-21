@@ -33,7 +33,8 @@ fn rig_over(sockets: Option<Arc<dyn SocketFactory>>, mesh: Option<Arc<dyn MeshCl
         Arc::new(concord_common::event::NullSink),
         crate::test_tasks(),
     );
-    let tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
+    let tunnel =
+        Tunnel::with_udp_flows(table, LoopbackGuard::new(false), crate::test_tasks(), None);
     let gate = GateOutbound::arc(false, []);
     let runtime = test_runtime_over(&tunnel, gate.clone(), sockets, mesh);
     tunnel.set_status(TunnelStatus::Running);
@@ -324,6 +325,8 @@ impl Peer {
 
 async fn udp_service(ip: IpAddr) -> (UdpSocket, SocketAddr) {
     let socket = UdpSocket::bind((ip, 0)).await.unwrap();
+    // Some tests answer a flow that has closed, which Windows reports on the next receive.
+    concord_platform::prepare_udp_socket(&socket2::SockRef::from(&socket)).unwrap();
     let addr = socket.local_addr().unwrap();
     (socket, addr)
 }
@@ -394,6 +397,21 @@ async fn a_flow_whose_socket_stays_ready_gives_the_worker_back() {
 }
 
 #[tokio::test]
+async fn a_flow_that_opens_with_a_dtls_record_ends_once_idle_as_dtls() {
+    const DTLS_HELLO: [u8; 13] = [22, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let rig = rig();
+    let assoc = rig.tunnel.open_udp_assoc_fixed().unwrap();
+    let (service, addr) = udp_service(Ipv4Addr::LOCALHOST.into()).await;
+    Peer::new(40000).send(&assoc, addr, &DTLS_HELLO);
+    received(&service).await;
+    tokio::time::pause();
+    tokio::time::sleep(Duration::from_secs(29)).await;
+    assert!(!rig.inner().table.is_empty());
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(rig.inner().table.is_empty());
+}
+
+#[tokio::test]
 async fn only_the_target_answers_a_flow() {
     let rig = rig();
     let assoc = rig.tunnel.open_udp_assoc_fixed().unwrap();
@@ -452,7 +470,7 @@ async fn closing_the_association_ends_its_flows_and_refuses_new_ones() {
     client.send(&assoc, addr, b"again");
     let mut buf = [0; 16];
     let more = tokio::time::timeout(Duration::from_millis(300), service.recv_from(&mut buf)).await;
-    assert!(more.is_err());
+    assert!(more.is_err(), "{more:?}");
 }
 
 #[tokio::test]

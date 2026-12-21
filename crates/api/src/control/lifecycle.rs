@@ -19,11 +19,7 @@ impl Control {
                 build: self.options.build.clone(),
             },
             platform: PlatformInfo {
-                os: if self.engine.is_android() {
-                    "android".to_string()
-                } else {
-                    std::env::consts::OS.to_string()
-                },
+                os: self.engine.host().platform.os().to_string(),
                 privileged: self.options.privileged,
                 capabilities: self.options.capabilities.clone(),
             },

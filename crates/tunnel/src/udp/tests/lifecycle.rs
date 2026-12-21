@@ -799,7 +799,7 @@ async fn forwarded_udp_reuse_admits_each_flow_even_at_the_same_ip() {
     forwarded_udp_case(Withdrawal::Reuse).await;
 }
 
-fn quic_dispatcher() -> Dispatcher {
+pub(super) fn quic_dispatcher() -> Dispatcher {
     Dispatcher::new(quic_config())
 }
 
@@ -847,7 +847,7 @@ fn waiting_quic_flow(deadline: Instant) -> Arc<Flow> {
         .plan_udp(&state.sniff_target())
         .expect("port 443 plans QUIC sniffer")
         .into_sniffer();
-    Flow::new(0, SniffState::Waiting { sniffer, deadline })
+    Flow::new(0, SniffState::Waiting { sniffer, deadline }, UDP_IDLE)
 }
 
 pub(crate) struct GateOutbound {
@@ -889,7 +889,7 @@ impl GateOutbound {
     }
 
     /// A node under `name`, which dials from the device when `local`.
-    fn node(name: &str, local: bool) -> Arc<Self> {
+    pub(crate) fn node(name: &str, local: bool) -> Arc<Self> {
         let mut node = Arc::into_inner(Self::arc(false, [])).unwrap();
         node.info.name = Arc::from(name);
         node.local = local;
@@ -1049,13 +1049,7 @@ fn test_runtime_with_sniffer(
     outbound: Arc<dyn Outbound>,
     sniffer: Dispatcher,
 ) -> Arc<Runtime> {
-    test_runtime_with_profile(
-        tunnel,
-        inner,
-        outbound,
-        sniffer,
-        concord_config::Profile::rejected_empty(),
-    )
+    test_runtime_with_profile(tunnel, inner, outbound, sniffer, profile_of("{}"))
 }
 
 pub(crate) fn test_runtime_with_profile(
@@ -1079,7 +1073,7 @@ pub(crate) fn test_runtime_over(
         tunnel.inner(),
         outbound,
         Dispatcher::new(DispatcherConfig::default()),
-        concord_config::Profile::rejected_empty(),
+        profile_of("{}"),
         sockets,
         mesh.map(with_gate_node),
     )
@@ -1132,6 +1126,7 @@ fn test_runtime_built(
             sock_opts: SockOpts::default(),
             ipv6: true,
             store_fake_ip: false,
+            cache_entries: None,
             tasks: Tasks::current(Default::default(), Default::default()),
             scripts: scripts.clone(),
             mesh: None,
@@ -1165,6 +1160,7 @@ fn test_runtime_built(
             factory: Arc::new(StaticFactory(outbound)),
             extra_builtins,
             tasks: Tasks::current(Default::default(), Default::default()),
+            etag_support: true,
         },
     )
     .unwrap();
@@ -1188,6 +1184,7 @@ fn test_runtime_built(
             mode: TunnelMode::Direct,
             ..Default::default()
         },
+        refuse_all: profile.refuse_all,
     });
     tunnel.install(runtime.clone());
     tunnel.set_status(TunnelStatus::Running);
@@ -1254,6 +1251,21 @@ async fn finish_sniffing_discards_late_quic_domain_when_both_notify_and_timeout_
         state.sniff_host
     );
     assert!(matches!(lock(&flow.pending).sniff, SniffState::Idle));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_flow_sniffed_as_quic_idles_as_quic() {
+    let (_tunnel, inner) = inner();
+    let flow = waiting_quic_flow(Instant::now() + QUIC_WAIT);
+    let reply: Arc<dyn UdpReply> = Arc::new(Client::default());
+    for fragment in QUIC_NGINX {
+        let fragment = hex::decode(fragment).unwrap();
+        deliver(&inner, &flow, UdpPayload::Borrowed(&fragment), &reply);
+    }
+    let mut state = quic_state();
+    finish_sniffing(&flow, &mut state).await;
+    assert_eq!(state.host.as_deref(), Some("quic.nginx.org"));
+    assert_eq!(flow.idle.load(Ordering::Relaxed), 30);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1347,6 +1359,7 @@ async fn finish_sniffing_releases_pending_lock_before_domain_matcher_runs() {
             sniffer,
             deadline: Instant::now() + QUIC_WAIT,
         },
+        UDP_IDLE,
     );
     *lock(&matcher.flow) = Some(flow.clone());
 
@@ -1612,7 +1625,7 @@ async fn evicted_flow_with_a_waiting_datagram_detaches_and_lets_replacement_bind
     // Part 1: Real NAT eviction of flow A while its first datagram waits for the wire.
     let flow_a = match inner
         .nat
-        .get_or_create_flow(id.clone(), || Flow::new(0, SniffState::Idle))
+        .get_or_create_flow(id.clone(), || Flow::new(0, SniffState::Idle, UDP_IDLE))
     {
         FlowSlot::Created(flow) => flow,
         FlowSlot::Existing(_) => panic!("expected fresh flow A"),
@@ -1651,7 +1664,7 @@ async fn evicted_flow_with_a_waiting_datagram_detaches_and_lets_replacement_bind
     // B immediately claims the same FlowId and reuses S via real session_for.
     let flow_b = match inner
         .nat
-        .get_or_create_flow(id.clone(), || Flow::new(0, SniffState::Idle))
+        .get_or_create_flow(id.clone(), || Flow::new(0, SniffState::Idle, UDP_IDLE))
     {
         FlowSlot::Created(flow) => flow,
         FlowSlot::Existing(_) => panic!("expected fresh flow B after eviction"),
@@ -1740,7 +1753,7 @@ async fn retired_flow_cannot_clobber_reply_after_replacement_binds() {
 
     let flow_a = match inner
         .nat
-        .get_or_create_flow(id.clone(), || Flow::new(0, SniffState::Idle))
+        .get_or_create_flow(id.clone(), || Flow::new(0, SniffState::Idle, UDP_IDLE))
     {
         FlowSlot::Created(flow) => flow,
         FlowSlot::Existing(_) => panic!("expected fresh flow A"),
@@ -1786,7 +1799,7 @@ async fn retired_flow_cannot_clobber_reply_after_replacement_binds() {
     // B takes over the same FlowId and binds to S BEFORE A's `finish_retire` runs.
     let flow_b = match inner
         .nat
-        .get_or_create_flow(id.clone(), || Flow::new(0, SniffState::Idle))
+        .get_or_create_flow(id.clone(), || Flow::new(0, SniffState::Idle, UDP_IDLE))
     {
         FlowSlot::Created(flow) => flow,
         FlowSlot::Existing(_) => panic!("expected fresh flow B"),
@@ -1846,7 +1859,7 @@ async fn deliver_via_stale_arc_after_retire_does_not_send() {
     };
     let flow = match inner
         .nat
-        .get_or_create_flow(id.clone(), || Flow::new(0, SniffState::Idle))
+        .get_or_create_flow(id.clone(), || Flow::new(0, SniffState::Idle, UDP_IDLE))
     {
         FlowSlot::Created(flow) => flow,
         FlowSlot::Existing(_) => panic!("expected fresh flow"),
@@ -1974,7 +1987,7 @@ async fn concurrent_session_for_racers_share_one_session_and_removal_leaves_repl
     };
     let old_flow = match inner
         .nat
-        .get_or_create_flow(id.clone(), || Flow::new(0, SniffState::Idle))
+        .get_or_create_flow(id.clone(), || Flow::new(0, SniffState::Idle, UDP_IDLE))
     {
         FlowSlot::Created(flow) => flow,
         FlowSlot::Existing(_) => panic!("expected old_flow"),
@@ -2006,7 +2019,7 @@ async fn concurrent_session_for_racers_share_one_session_and_removal_leaves_repl
     assert_eq!(gate.dials.load(Ordering::SeqCst), 2);
     let new_flow = match inner
         .nat
-        .get_or_create_flow(id.clone(), || Flow::new(0, SniffState::Idle))
+        .get_or_create_flow(id.clone(), || Flow::new(0, SniffState::Idle, UDP_IDLE))
     {
         FlowSlot::Created(flow) => flow,
         FlowSlot::Existing(_) => panic!("expected new_flow"),
@@ -2144,7 +2157,7 @@ async fn concurrent_get_or_create_flow_merges_complementary_quic_fragments_plain
                     },
                     None => SniffState::Idle,
                 };
-                Flow::new(0, sniff)
+                Flow::new(0, sniff, UDP_IDLE)
             });
             let flow = match slot {
                 FlowSlot::Created(flow) => {
@@ -2223,7 +2236,7 @@ async fn a_flow_routes_with_the_options_of_the_runtime_it_began_in() {
     let epoch = CloseEpoch::capture(&inner);
     let flow = match inner
         .nat
-        .get_or_create_flow(id.clone(), || Flow::new(0, SniffState::Idle))
+        .get_or_create_flow(id.clone(), || Flow::new(0, SniffState::Idle, UDP_IDLE))
     {
         FlowSlot::Created(flow) => flow,
         FlowSlot::Existing(_) => panic!("expected fresh flow"),
@@ -2268,7 +2281,7 @@ async fn close_all_after_admission_before_first_poll_blocks_establish() {
     let epoch = CloseEpoch::capture(&inner);
     let flow = match inner
         .nat
-        .get_or_create_flow(id.clone(), || Flow::new(0, SniffState::Idle))
+        .get_or_create_flow(id.clone(), || Flow::new(0, SniffState::Idle, UDP_IDLE))
     {
         FlowSlot::Created(flow) => flow,
         FlowSlot::Existing(_) => panic!("expected fresh flow"),
@@ -2308,7 +2321,7 @@ async fn close_all_after_admission_before_first_poll_blocks_establish() {
     let live_epoch = CloseEpoch::capture(&inner);
     let live_flow = match inner
         .nat
-        .get_or_create_flow(id.clone(), || Flow::new(0, SniffState::Idle))
+        .get_or_create_flow(id.clone(), || Flow::new(0, SniffState::Idle, UDP_IDLE))
     {
         FlowSlot::Created(flow) => flow,
         FlowSlot::Existing(_) => panic!("expected fresh live flow"),
@@ -2505,7 +2518,8 @@ async fn plain_session_early_receive_exit_does_not_publish_dead_slot() {
         ended: tokio::sync::Notify::new(),
     });
     let table = ConnTable::new(sink.clone(), crate::test_tasks());
-    let tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
+    let tunnel =
+        Tunnel::with_udp_flows(table, LoopbackGuard::new(false), crate::test_tasks(), None);
     let inner = tunnel.inner().clone();
     let (closed_tx, closed_rx) = std::sync::mpsc::sync_channel(1);
     let failing = Arc::new(EarlyErrWire {
@@ -2588,7 +2602,7 @@ async fn plain_session_early_receive_exit_does_not_publish_dead_slot() {
         conn: 0,
         dst: dst.clone(),
     };
-    let flow = Flow::new(0, SniffState::Idle);
+    let flow = Flow::new(0, SniffState::Idle, UDP_IDLE);
     assert!(bind_default(&flow, &id, &second).is_some());
     retire(&inner, &second);
 }
@@ -2614,7 +2628,7 @@ async fn an_idle_flow_expires_closes_its_wire_and_frees_its_key() {
         };
         handle(&inner, flow, UdpPayload::Borrowed(b"ask"), &reply);
     };
-    let past_the_timeout = inner.live().udp_timeout + Duration::from_secs(3);
+    let past_the_timeout = idle_for(53, b"ask") + Duration::from_secs(3);
 
     for wire in &wires {
         ask();
@@ -2631,6 +2645,47 @@ async fn an_idle_flow_expires_closes_its_wire_and_frees_its_key() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn each_flow_idles_by_its_port_and_their_session_by_the_longest() {
+    let (tunnel, inner) = inner();
+    let wire = Arc::new(Wire::default());
+    let gate = GateOutbound::arc(false, [wire.clone() as Arc<dyn PacketSession>]);
+    let _runtime = test_runtime(&tunnel, &inner, gate.clone());
+    let reply: Arc<dyn UdpReply> = Arc::new(Client::default());
+    let inbound = InboundInfo::new(InboundKind::Socks5);
+    let dns = target();
+    let game = Address::Socket("1.1.1.1:27015".parse().unwrap());
+    for dst in [&dns, &game] {
+        let flow = UdpFlow {
+            inbound: &inbound,
+            src: source(),
+            conn: 0,
+            dst: dst.clone(),
+            dscp: 0,
+        };
+        handle(&inner, flow, UdpPayload::Borrowed(b"ask"), &reply);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert_eq!(gate.dials.load(Ordering::SeqCst), 1);
+    assert_eq!(lock(&wire.sent).len(), 2);
+    let held = |dst: &Address| {
+        inner.nat.flows.contains_key(&FlowId {
+            src: source(),
+            conn: 0,
+            dst: dst.clone(),
+        })
+    };
+
+    tokio::time::sleep(Duration::from_secs(13)).await;
+    assert!(!held(&dns));
+    assert!(held(&game));
+    assert!(!wire.closed.load(Ordering::Relaxed));
+
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    assert!(!held(&game));
+    assert!(wire.closed.load(Ordering::Relaxed));
+}
+
 #[test]
 fn start_scanner_runs_on_bound_handle_outside_runtime() {
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -2640,7 +2695,7 @@ fn start_scanner_runs_on_bound_handle_outside_runtime() {
     let tasks =
         concord_common::Tasks::new(Default::default(), Default::default(), rt.handle().clone());
     let table = ConnTable::new(Arc::new(NullSink), tasks.clone());
-    let tunnel = Tunnel::new(table, LoopbackGuard::new(false), tasks);
+    let tunnel = Tunnel::with_udp_flows(table, LoopbackGuard::new(false), tasks, None);
     let inner = tunnel.inner().clone();
 
     let id = FlowId {
@@ -2648,7 +2703,10 @@ fn start_scanner_runs_on_bound_handle_outside_runtime() {
         conn: 0,
         dst: target(),
     };
-    inner.nat.flows.insert(id, Flow::new(0, SniffState::Idle));
+    inner
+        .nat
+        .flows
+        .insert(id, Flow::new(0, SniffState::Idle, UDP_IDLE));
 
     start_scanner(&inner);
     assert!(
@@ -2691,7 +2749,7 @@ async fn session_restore_entries_reclaim_on_flow_retire_and_promote_collisions()
         };
         let flow = match inner
             .nat
-            .get_or_create_flow(id.clone(), || Flow::new(0, SniffState::Idle))
+            .get_or_create_flow(id.clone(), || Flow::new(0, SniffState::Idle, UDP_IDLE))
         {
             FlowSlot::Created(f) => f,
             FlowSlot::Existing(_) => panic!("expected fresh flow {i}"),
@@ -2726,7 +2784,7 @@ async fn session_restore_entries_reclaim_on_flow_retire_and_promote_collisions()
         };
         let flow = match inner
             .nat
-            .get_or_create_flow(id.clone(), || Flow::new(0, SniffState::Idle))
+            .get_or_create_flow(id.clone(), || Flow::new(0, SniffState::Idle, UDP_IDLE))
         {
             FlowSlot::Created(f) => f,
             FlowSlot::Existing(_) => panic!("expected fresh flow"),
@@ -2822,6 +2880,7 @@ async fn retire_and_sniff_finish_drop_domain_matcher_outside_pending_lock() {
                 sniffer,
                 deadline: Instant::now() + QUIC_WAIT,
             },
+            UDP_IDLE,
         );
         *lock(&matcher.flow) = Some(Arc::downgrade(&flow));
         // Drop dispatcher and local matcher Arc so the flow's SniffState owns the last reference.
@@ -3231,7 +3290,8 @@ impl CountingSink {
             closed: AtomicUsize::new(0),
         });
         let table = ConnTable::new(sink.clone(), crate::test_tasks());
-        let tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
+        let tunnel =
+            Tunnel::with_udp_flows(table, LoopbackGuard::new(false), crate::test_tasks(), None);
         let inner = tunnel.inner().clone();
         (sink, tunnel, inner)
     }
@@ -3316,7 +3376,7 @@ impl MeshClaims for Holding {
     async fn settled(&self) {}
 }
 
-fn profile_of(yaml: &str) -> concord_config::Profile {
+pub(crate) fn profile_of(yaml: &str) -> concord_config::Profile {
     concord_config::load(yaml.as_bytes(), &Default::default()).unwrap()
 }
 
@@ -3672,7 +3732,7 @@ async fn sessions_through_two_live_outbounds_have_different_keys() {
 async fn both_families(leaf: Arc<GateOutbound>) -> (bool, [bool; 2]) {
     let table = ConnTable::new(Arc::new(concord_common::NullSink), crate::test_tasks());
     let guard = concord_net::LoopbackGuard::new(true);
-    let tunnel = Tunnel::new(table, guard, crate::test_tasks());
+    let tunnel = Tunnel::with_udp_flows(table, guard, crate::test_tasks(), None);
     let inner = tunnel.inner().clone();
     let runtime = test_runtime(&tunnel, &inner, leaf.clone());
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -3733,7 +3793,7 @@ async fn a_lookup_and_the_session_after_it_share_one_deadline() {
     };
     let flow = match inner
         .nat
-        .get_or_create_flow(id.clone(), || Flow::new(0, SniffState::Idle))
+        .get_or_create_flow(id.clone(), || Flow::new(0, SniffState::Idle, UDP_IDLE))
     {
         FlowSlot::Created(flow) => flow,
         FlowSlot::Existing(_) => panic!("expected fresh flow"),
@@ -3793,10 +3853,11 @@ async fn a_writer_error_after_management_close_keeps_the_core_reason() {
         Arc::new(UnwindOnCounterInterest::default()),
         crate::test_tasks(),
     );
-    let tunnel = Tunnel::new(
+    let tunnel = Tunnel::with_udp_flows(
         table.clone(),
         LoopbackGuard::new(false),
         crate::test_tasks(),
+        None,
     );
     let inner = tunnel.inner().clone();
     let reply = Arc::new(CloseOnWrite(Mutex::new(None)));
@@ -3829,7 +3890,8 @@ async fn a_fatal_adopted_write_closes_before_counter_interest_can_unwind() {
 
     let sink = Arc::new(UnwindOnCounterInterest::default());
     let table = ConnTable::new(sink.clone(), crate::test_tasks());
-    let tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
+    let tunnel =
+        Tunnel::with_udp_flows(table, LoopbackGuard::new(false), crate::test_tasks(), None);
     let inner = tunnel.inner().clone();
     let wire = Arc::new(Wire {
         recv_batches: true,
@@ -3875,7 +3937,8 @@ async fn a_failed_adopted_receive_records_why_the_session_ended() {
         Arc::new(UnwindOnCounterInterest::default()),
         crate::test_tasks(),
     );
-    let tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
+    let tunnel =
+        Tunnel::with_udp_flows(table, LoopbackGuard::new(false), crate::test_tasks(), None);
     let inner = tunnel.inner().clone();
     let wire = Arc::new(Wire {
         recv_batches: true,
@@ -3904,7 +3967,7 @@ fn bound_with_a_queued_datagram(inner: &Inner, session: &Arc<Session>) -> BoundF
     };
     let FlowSlot::Created(flow) = inner
         .nat
-        .get_or_create_flow(id.clone(), || Flow::new(0, SniffState::Idle))
+        .get_or_create_flow(id.clone(), || Flow::new(0, SniffState::Idle, UDP_IDLE))
     else {
         panic!("a new flow");
     };
@@ -4075,6 +4138,8 @@ struct Associations {
     options: &'static str,
     network_changes: bool,
     awaits_a_test: bool,
+    /// Routes to `backup`, whose chain has no smart group.
+    plain: bool,
 }
 
 async fn choices_as_associations_fail(error: fn() -> io::Error) -> Vec<String> {
@@ -4087,7 +4152,8 @@ async fn choices_as_associations_fail(error: fn() -> io::Error) -> Vec<String> {
 
 async fn choices_as(error: fn() -> io::Error, run: Associations) -> Vec<String> {
     let table = ConnTable::new(Arc::new(NullSink), crate::test_tasks());
-    let tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
+    let tunnel =
+        Tunnel::with_udp_flows(table, LoopbackGuard::new(false), crate::test_tasks(), None);
     let inner = tunnel.inner().clone();
     tunnel.set_status(TunnelStatus::Running);
     let outbound = Arc::new(Unassociable {
@@ -4106,8 +4172,9 @@ async fn choices_as(error: fn() -> io::Error, run: Associations) -> Vec<String> 
             "proxy-groups:
   - {{name: backup, type: select, proxies: [DIRECT]}}
   - {{name: s, type: smart, proxies: [DIRECT, backup], url: 'http://probe.test/'{}}}
-rules: ['MATCH,s']",
-            run.options
+rules: ['MATCH,{}']",
+            run.options,
+            if run.plain { "backup" } else { "s" }
         )),
     );
     tunnel.set_live(Default::default());
@@ -4117,8 +4184,9 @@ rules: ['MATCH,s']",
     let mut decision = crate::tcp::route_traced(&runtime, &mut state, &live)
         .await
         .unwrap();
-    assert!(
+    assert_eq!(
         runtime.outbounds.has_smart(&decision.chain),
+        !run.plain,
         "{:?}",
         decision.chain
     );
@@ -4195,6 +4263,24 @@ async fn a_udp_association_refused_after_the_network_changed_is_not_booked() {
             choices_as(|| io::ErrorKind::ConnectionRefused.into(), once).await,
             [expected],
             "{network_changes}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn only_a_udp_association_through_a_smart_group_reads_the_network_first() {
+    for (plain, reads) in [(true, 0), (false, 1)] {
+        crate::smart::tests::BEFORE_READS.with(|count| count.set(0));
+        let once = Associations {
+            count: 1,
+            plain,
+            ..Default::default()
+        };
+        choices_as(|| io::ErrorKind::ConnectionRefused.into(), once).await;
+        assert_eq!(
+            crate::smart::tests::BEFORE_READS.with(std::cell::Cell::get),
+            reads,
+            "{plain}"
         );
     }
 }

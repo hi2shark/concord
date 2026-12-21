@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
+use concord_common::addr::unmap;
 use concord_common::budget::DEFAULT_GEO_LIMIT;
 use concord_common::sync::lock;
 
@@ -553,13 +554,6 @@ fn decode_error(path: &Path, base: &str) -> GeoError {
             .and_then(|n| n.to_str())
             .unwrap_or_default()
     ))
-}
-
-fn unmap(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
-        IpAddr::V4(_) => ip,
-    }
 }
 
 #[cfg(test)]

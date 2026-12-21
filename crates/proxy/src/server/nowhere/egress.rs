@@ -156,6 +156,7 @@ impl Egress {
             initial_mtu: None,
             mtu_discovery_upper_bound: None,
             congestion: Some(congestion),
+            limit: None,
         }
         .build();
         if let Some(transport) = Arc::get_mut(&mut transport) {

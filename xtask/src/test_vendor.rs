@@ -15,8 +15,6 @@ struct Suite {
     features: &'static str,
     patched: &'static [&'static str],
     siblings: &'static [&'static str],
-    /// Files omitted from the crates.io package that its library tests include, relative to the
-    /// repository root and to the temporary copy's root.
     fixtures: &'static [(&'static str, &'static str)],
     skips: &'static [&'static str],
     /// Concord tests that a feature or `cfg` could drop from the build without failing it; the run

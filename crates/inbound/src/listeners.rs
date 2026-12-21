@@ -3,32 +3,36 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use concord_common::addr::unmap_socket;
 use concord_common::quota::{OwnedQuotaGuard, Quota};
 use concord_common::serve::{HeldUdp, InboundCx, ReloadOutcome, UdpServe};
 use concord_common::{Address, FlowHandler, InboundKind, Special, Tasks};
 use concord_platform::FdPressure;
 use socket2::{SockRef, TcpKeepalive};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio::task::{JoinError, JoinHandle};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 use crate::accept::accept_loop;
-use crate::bind::{BindHost, BindKey, bind_tcp, bind_udp, bind_udp_alone, resolve_host};
+use crate::bind::{
+    BindHost, BindKey, bind_tcp, bind_udp, bind_udp_alone, bound_addr, resolve_host,
+};
 use crate::ctx::{
-    Auth, Client, HANDSHAKE_TIMEOUT, ListenCtx, Live, Peer, Shared, Slot, Snapshot, TlsDialer,
-    unmap_addr,
+    Auth, Client, Credentials, HANDSHAKE_TIMEOUT, ListenCtx, Live, Peer, Slot, Snapshot, TlsDialer,
 };
 use crate::listener::{
-    ListenerId, NamedListener, Port, ProxyAuth, Service, Sockets, Tcp, Udp, drain_stops,
+    ListenerId, NamedListener, Port, ProxyAuth, Service, Sockets, Speaks, Tcp, Udp, drain_stops,
 };
 use crate::socks_udp::AssocGate;
-use crate::spec::{Authenticator, CredentialPolicy, Keepalive, ListenSpec, Policy};
+use crate::spec::{Asks, Authenticator, Keepalive, ListenSpec, Policy};
 use crate::transparent::{Transparent, handle_redir, handle_tproxy};
 use crate::udp::UdpOut;
 use crate::{ListenError, ListenerKind};
 use crate::{http, socks};
+
+mod background;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bound {
@@ -36,11 +40,12 @@ pub struct Bound {
     pub addr: SocketAddr,
 }
 
-/// A port is kept across a reload while both of these stay the same.
+/// A port is kept across a reload while all of these stay the same.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PortKey {
     pub(crate) bind: BindKey,
     pub(crate) sockets: Sockets,
+    pub(crate) speaks: Speaks,
 }
 
 struct ListenerExit {
@@ -119,7 +124,6 @@ fn default_handshake_quota() -> Arc<Quota> {
 }
 
 struct ListenerRuntime {
-    shared: Arc<Shared>,
     transparent: Option<Arc<dyn Transparent>>,
     assoc_gate: AssocGate,
     fd_pressure: Arc<FdPressure>,
@@ -156,7 +160,6 @@ impl Listeners {
     fn from_parts(transparent: Option<Arc<dyn Transparent>>, handshake_quota: Arc<Quota>) -> Self {
         Listeners {
             runtime: Arc::new(ListenerRuntime {
-                shared: Arc::new(Shared::new(Policy::from_spec(&ListenSpec::default()))),
                 transparent,
                 assoc_gate: AssocGate::default(),
                 fd_pressure: Arc::new(FdPressure::new()),
@@ -178,12 +181,16 @@ impl Listeners {
     }
 
     /// Brings the listeners in line with `spec` and `named`. Updates are per-port atomic
-    /// rather than whole-set atomic: a live port whose bind address and sockets are unchanged keeps
-    /// its socket and serves the new generation; a changed port closes before rebinding; a port
+    /// rather than whole-set atomic: a live port whose bind address, sockets and protocol are
+    /// unchanged keeps its socket and serves the new generation; a changed port closes before
+    /// rebinding; a port
     /// that fails to bind is omitted from the published listening set, reported in the returned
     /// errors, and retried on the next reload (matching mihomo `listener/listener.go`).
-    /// Auth, LAN ACL, handler and client TLS dialer apply as one snapshot; cancellation before
-    /// acquiring the lock leaves the previous set untouched. The owner-runtime task
+    /// Each port takes the auth, LAN ACL, handler and client TLS dialer as one snapshot with
+    /// its own endpoint, and a client is admitted by what its port serves when it is checked;
+    /// the ports dropped stop admitting before a kept port's slot takes the new snapshot, while a
+    /// protocol's own UDP endpoint takes it through that endpoint's reload. Cancellation
+    /// before acquiring the lock leaves the previous set untouched. The owner-runtime task
     /// holds the lock until the update completes, even if its join handle is dropped.
     pub async fn reconcile_with(
         &self,
@@ -276,17 +283,6 @@ impl Listeners {
     }
 }
 
-fn bound_addr(tcp: Option<SocketAddr>, udp: Option<&UdpSocket>) -> io::Result<SocketAddr> {
-    match (tcp, udp) {
-        (Some(local), _) => Ok(local),
-        (None, Some(udp)) => udp.local_addr(),
-        (None, None) => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "no network to listen on",
-        )),
-    }
-}
-
 impl ListenerRuntime {
     async fn reconcile(
         &self,
@@ -304,38 +300,28 @@ impl ListenerRuntime {
         for want in wants.into_iter().map(Arc::new) {
             let mut previous = old.remove(&want.id).unwrap_or_default();
             if want.service.background().is_some() {
-                let port = match previous.pop() {
-                    Some(port) if port.listening() => port,
-                    Some(port) => {
-                        dropped.push(port);
-                        backgrounds.push(want);
-                        continue;
-                    }
-                    None => {
-                        backgrounds.push(want);
-                        continue;
-                    }
-                };
-                let live = self.live(&want, 0, &port.tasks, &snapshot);
-                let applied = match (&port.background, want.service.background()) {
-                    (Some(service), Some(next)) => {
-                        service.reload(next, live.cx.clone()) == ReloadOutcome::Applied
-                    }
-                    _ => false,
-                };
-                if applied {
-                    kept.push((want, port, live));
-                    continue;
+                if let Some(running_port) = background::reconcile(
+                    self,
+                    previous.pop(),
+                    want.clone(),
+                    &snapshot,
+                    &mut dropped,
+                )
+                .await
+                {
+                    kept.push(running_port);
+                } else {
+                    backgrounds.push(want);
                 }
-                dropped.push(port);
-                backgrounds.push(want);
                 continue;
             }
             let sockets = want.service.sockets();
+            let speaks = want.service.speaks();
             for bind in &want.binds {
                 let key = PortKey {
                     bind: *bind,
                     sockets,
+                    speaks,
                 };
                 match previous.iter().position(|port| {
                     port.key == key && !port.handles.iter().any(JoinHandle::is_finished)
@@ -391,7 +377,6 @@ impl ListenerRuntime {
                 }
             }
         }
-        self.shared.publish(snapshot);
         for (slot, live) in remaining {
             slot.store(live);
         }
@@ -401,7 +386,6 @@ impl ListenerRuntime {
     fn live(&self, want: &Want, mark: u32, tasks: &Tasks, snapshot: &Arc<Snapshot>) -> Arc<Live> {
         let ctx = |name: &Arc<str>| {
             Arc::new(ListenCtx {
-                shared: self.shared.clone(),
                 snapshot: snapshot.clone(),
                 name: name.clone(),
                 special: want.special.clone(),
@@ -435,7 +419,7 @@ impl ListenerRuntime {
         tasks: &Tasks,
         snapshot: &Arc<Snapshot>,
     ) -> io::Result<Port> {
-        let PortKey { bind, sockets } = key;
+        let PortKey { bind, sockets, .. } = key;
         let transparent = if sockets.needs_transparent() {
             Some(self.transparent.clone().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::Unsupported, "not supported on this platform")
@@ -472,8 +456,8 @@ impl ListenerRuntime {
         };
 
         let live = self.live(want, bind.mark, tasks, snapshot);
-        let slot = Arc::new(Slot::new(live.clone()));
         let cancel = tasks.child_token();
+        let slot = Arc::new(Slot::new(live.clone(), cancel.clone()));
         let mut handles = Vec::new();
         let (endpoint, udp) = match (udp, want.service.endpoint()) {
             (Some(socket), Some(service)) => {
@@ -524,7 +508,7 @@ impl ListenerRuntime {
                     return;
                 };
                 connections.spawn(serve_conn(
-                    accept_slot.load(),
+                    accept_slot.clone(),
                     stream,
                     from,
                     transparent.clone(),
@@ -578,9 +562,10 @@ impl ListenerRuntime {
                     tcp: Tcp::None,
                     udp: Udp::None,
                 },
+                speaks: Speaks::Background,
             },
             local,
-            slot: Arc::new(Slot::new(live)),
+            slot: Arc::new(Slot::new(live, cancel.clone())),
             tasks: tasks.clone(),
             cancel: cancel.clone(),
             endpoint: None,
@@ -712,17 +697,19 @@ async fn first_byte(stream: &TcpStream) -> Option<u8> {
 }
 
 async fn serve_socks(
-    live: &Live,
+    (port, live): (&Arc<Slot>, &Live),
     stream: TcpStream,
     peer: Peer,
     bind_local: SocketAddr,
-    creds: CredentialPolicy<'_>,
+    creds: impl Asks,
     permit: OwnedQuotaGuard,
     handshake_quota: Arc<Quota>,
 ) {
     match first_byte(&stream).await {
         Some(4) => socks::handle_socks4(&live.tcp, stream, peer, creds).await,
-        Some(5) => socks::handle_socks5(live, stream, peer, bind_local, creds, permit).await,
+        Some(5) => {
+            socks::handle_socks5((port, live), stream, peer, bind_local, creds, permit).await
+        }
         Some(_) if matches!(&*live.service, Service::Mixed { .. }) => {
             http::serve(
                 live.tcp.clone(),
@@ -739,7 +726,7 @@ async fn serve_socks(
 }
 
 async fn serve_conn(
-    live: Arc<Live>,
+    port: Arc<Slot>,
     stream: TcpStream,
     from: SocketAddr,
     transparent: Option<Arc<dyn Transparent>>,
@@ -751,8 +738,11 @@ async fn serve_conn(
         return;
     };
     let peer = Peer {
-        src: unmap_addr(from),
-        local: unmap_addr(local),
+        src: unmap_socket(from),
+        local: unmap_socket(local),
+    };
+    let Some(live) = port.admitting() else {
+        return;
     };
     let ctx = &live.tcp;
     let policy = &ctx.snapshot.policy;
@@ -762,11 +752,20 @@ async fn serve_conn(
         return;
     }
     configure(&stream, policy.keepalive);
-    let creds = live.auth.credentials(policy, ip);
+    let creds = Credentials { port: &port, ip };
 
     match &*live.service {
         Service::Mixed { .. } | Service::Socks { .. } => {
-            serve_socks(&live, stream, peer, local, creds, permit, handshake_quota).await
+            serve_socks(
+                (&port, &live),
+                stream,
+                peer,
+                local,
+                creds,
+                permit,
+                handshake_quota,
+            )
+            .await
         }
         Service::Http(_) => {
             http::serve(ctx.clone(), stream, peer, creds, permit, handshake_quota).await
@@ -811,11 +810,13 @@ mod tests {
     };
     use concord_common::{BoxStream, FlowMeta, UdpFlow, UdpPayload, UdpReply};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UdpSocket;
     use tokio::sync::{Notify, watch};
 
     use super::*;
 
     struct TaggedHandler {
+        /// The users it takes connections from, `|` between them; empty takes anyone.
         expected_user: &'static str,
         hits: AtomicUsize,
         mismatch: AtomicBool,
@@ -824,7 +825,10 @@ mod tests {
     impl FlowHandler for TaggedHandler {
         fn handle_tcp(&self, meta: FlowMeta, mut stream: BoxStream) {
             if !self.expected_user.is_empty()
-                && meta.inbound.user.as_deref() != Some(self.expected_user)
+                && !self
+                    .expected_user
+                    .split('|')
+                    .any(|user| meta.inbound.user.as_deref() == Some(user))
             {
                 self.mismatch.store(true, Ordering::SeqCst);
             }
@@ -1003,7 +1007,7 @@ mod tests {
             named_endpoint("rebind", addr, b"new", 1, None),
         );
         let id = want.id.clone();
-        let snapshot = listeners.runtime.shared.load();
+        let snapshot = Snapshot::unset();
         let cancel = tasks.child_token();
         let (held, released) = HeldUdp::new(socket);
         let tracker = tokio_util::task::TaskTracker::new();
@@ -1022,10 +1026,12 @@ mod tests {
                     tcp: Tcp::None,
                     udp: Udp::Plain,
                 },
+                speaks: want.service.speaks(),
             },
             local: addr,
             slot: Arc::new(Slot::new(
                 listeners.runtime.live(&want, 0, &tasks, &snapshot),
+                CancellationToken::new(),
             )),
             tasks: tasks.clone(),
             cancel: cancel.clone(),
@@ -1122,6 +1128,23 @@ mod tests {
             ),
         ];
 
+        let slots = |running: &HashMap<ListenerId, Vec<Port>>| -> Vec<Arc<Slot>> {
+            running
+                .values()
+                .flatten()
+                .map(|port| port.slot.clone())
+                .collect()
+        };
+        let verify = |slots: &[Arc<Slot>], user: &[u8], pass: &[u8]| {
+            slots.iter().all(|slot| {
+                let policy = slot.load().tcp.snapshot.policy.clone();
+                let loopback = std::net::Ipv4Addr::LOCALHOST.into();
+                policy
+                    .authenticator(loopback)
+                    .is_some_and(|auth| auth.verify(user, pass))
+            })
+        };
+        let before = slots(&*listeners.running.lock().await);
         let mut fut =
             Box::pin(listeners.reconcile_with(&spec2, named2, h2.clone(), None, tasks.clone()));
         tokio::select! {
@@ -1129,14 +1152,8 @@ mod tests {
             () = entered.notified() => {}
         }
         assert!(
-            listeners
-                .runtime
-                .shared
-                .policy()
-                .authenticator(std::net::Ipv4Addr::LOCALHOST.into())
-                .unwrap()
-                .verify(b"u1", b"p1"),
-            "shared snapshot must not flip before port transitions complete"
+            verify(&before, b"u1", b"p1"),
+            "a port took the new snapshot before the port transitions completed"
         );
         drop(fut);
         release.notify_one();
@@ -1160,15 +1177,8 @@ mod tests {
         );
         assert_eq!(udp_roundtrip(applied_addr, b"hi").await, b"v2:hi");
         assert_eq!(udp_roundtrip(rebind_addr, b"hi").await, b"v2:hi");
-        assert!(
-            listeners
-                .runtime
-                .shared
-                .policy()
-                .authenticator(std::net::Ipv4Addr::LOCALHOST.into())
-                .unwrap()
-                .verify(b"u2", b"p2")
-        );
+        let after = slots(&*listeners.running.lock().await);
+        assert!(verify(&after, b"u2", b"p2"));
 
         let mut stop = Box::pin(listeners.stop_all(&tasks));
         tokio::select! {
@@ -1792,15 +1802,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_reloads_never_observe_mismatched_policy_and_handler() {
+    async fn concurrent_reloads_between_two_logins_hand_on_only_their_users() {
         let listeners = Arc::new(Listeners::new());
         let h1 = Arc::new(TaggedHandler {
-            expected_user: "u1",
+            expected_user: "u1|u2",
             hits: AtomicUsize::new(0),
             mismatch: AtomicBool::new(false),
         });
         let h2 = Arc::new(TaggedHandler {
-            expected_user: "u2",
+            expected_user: "u1|u2",
             hits: AtomicUsize::new(0),
             mismatch: AtomicBool::new(false),
         });
@@ -1900,14 +1910,209 @@ mod tests {
         reloader.await.unwrap();
 
         assert!(
-            !h1.mismatch.load(Ordering::SeqCst),
-            "handler 1 received a connection authenticated under policy 2"
-        );
-        assert!(
-            !h2.mismatch.load(Ordering::SeqCst),
-            "handler 2 received a connection authenticated under policy 1"
+            !h1.mismatch.load(Ordering::SeqCst) && !h2.mismatch.load(Ordering::SeqCst),
+            "a connection reached a handler as neither user while the listener was reloaded"
         );
         assert!(h1.hits.load(Ordering::SeqCst) + h2.hits.load(Ordering::SeqCst) > 0);
+        listeners.stop_all(&tasks).await;
+    }
+
+    /// A connection to the SOCKS listener at `addr` that has been asked to log in.
+    async fn greeted(addr: SocketAddr) -> TcpStream {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(&[5, 1, 2]).await.unwrap();
+        let mut method = [0u8; 2];
+        stream.read_exact(&mut method).await.unwrap();
+        assert_eq!(method, [5, 2]);
+        stream
+    }
+
+    async fn logs_in(mut stream: TcpStream, user: &str, pass: &str) -> bool {
+        let mut login = vec![1, user.len() as u8];
+        login.extend_from_slice(user.as_bytes());
+        login.push(pass.len() as u8);
+        login.extend_from_slice(pass.as_bytes());
+        stream.write_all(&login).await.unwrap();
+        let mut answer = [0u8; 2];
+        stream.read_exact(&mut answer).await.is_ok() && answer == [1, 0]
+    }
+
+    #[tokio::test]
+    async fn a_login_is_checked_against_the_policy_in_force_when_it_is_presented() {
+        let listeners = Listeners::new();
+        let tasks = Tasks::current(Default::default(), Default::default());
+        let handler = Arc::new(TaggedHandler {
+            expected_user: "",
+            hits: AtomicUsize::new(0),
+            mismatch: AtomicBool::new(false),
+        });
+        let spec = |user: &str, port| ListenSpec {
+            socks_port: Some(port),
+            authentication: vec![(user.into(), "pass".into())],
+            ..Default::default()
+        };
+        let first = spec("old", 0);
+        let errors = listeners
+            .reconcile(&first, handler.clone(), tasks.clone())
+            .await;
+        assert!(errors.is_empty());
+        let addr = listeners.bound().await[0].addr;
+        let kept = spec("old", addr.port());
+        assert!(
+            listeners
+                .reconcile(&kept, handler.clone(), tasks.clone())
+                .await
+                .is_empty()
+        );
+        let (first, second) = (greeted(addr).await, greeted(addr).await);
+
+        let again = spec("new", addr.port());
+        assert!(
+            listeners
+                .reconcile(&again, handler, tasks.clone())
+                .await
+                .is_empty()
+        );
+        assert_eq!(listeners.bound().await[0].addr, addr);
+        assert!(!logs_in(first, "old", "pass").await);
+        assert!(logs_in(second, "new", "pass").await);
+        listeners.stop_all(&tasks).await;
+    }
+
+    fn named_proxy(service: Service, bind: SocketAddr, proxy: &str) -> NamedListener {
+        NamedListener {
+            id: ListenerId::Named("in".into()),
+            name: "in".into(),
+            label: "in listener".into(),
+            binds: vec![bind],
+            routing_mark: 0,
+            special: Some(Arc::new(Special {
+                proxy: Some(proxy.into()),
+                rules: None,
+            })),
+            service,
+        }
+    }
+
+    fn socks_of(users: &[(&str, &str)]) -> Service {
+        let users = users
+            .iter()
+            .map(|(user, pass)| ((*user).into(), (*pass).into()))
+            .collect();
+        Service::Socks {
+            auth: ProxyAuth::Own(users),
+            udp: false,
+        }
+    }
+
+    /// A port bound for `service` once, then pinned to the address it got.
+    async fn pinned(
+        listeners: &Listeners,
+        service: impl Fn() -> Service,
+        handler: Arc<dyn FlowHandler>,
+        tasks: &Tasks,
+    ) -> SocketAddr {
+        let spec = ListenSpec::default();
+        let any = "127.0.0.1:0".parse().unwrap();
+        let named = vec![named_proxy(service(), any, "A")];
+        let errors =
+            (listeners.reconcile_with(&spec, named, handler.clone(), None, tasks.clone())).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        let addr = listeners.local_addrs(&ListenerId::Named("in".into())).await[0];
+        let named = vec![named_proxy(service(), addr, "A")];
+        let errors = (listeners.reconcile_with(&spec, named, handler, None, tasks.clone())).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        addr
+    }
+
+    #[tokio::test]
+    async fn a_listener_that_comes_to_speak_another_protocol_lets_no_old_login_through() {
+        let listeners = Listeners::new();
+        let tasks = Tasks::current(Default::default(), Default::default());
+        let handler = Arc::new(TaggedHandler {
+            expected_user: "",
+            hits: AtomicUsize::new(0),
+            mismatch: AtomicBool::new(false),
+        });
+        let socks = || socks_of(&[("user", "pass")]);
+        let addr = pinned(&listeners, socks, handler.clone(), &tasks).await;
+        let begun = greeted(addr).await;
+
+        let http = vec![named_proxy(
+            Service::Http(ProxyAuth::Own(Vec::new())),
+            addr,
+            "A",
+        )];
+        let spec = ListenSpec::default();
+        let errors = (listeners.reconcile_with(&spec, http, handler, None, tasks.clone())).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(
+            !logs_in(begun, "user", "guess").await,
+            "a SOCKS5 login begun before the listener turned HTTP took the HTTP policy"
+        );
+        listeners.stop_all(&tasks).await;
+    }
+
+    /// The `proxy` of each connection handed to it.
+    #[derive(Default)]
+    struct Routes(std::sync::Mutex<Vec<Option<Arc<str>>>>, Notify);
+
+    impl FlowHandler for Routes {
+        fn handle_tcp(&self, meta: FlowMeta, _stream: BoxStream) {
+            let proxy = meta
+                .inbound
+                .special
+                .and_then(|special| special.proxy.clone());
+            self.0.lock().unwrap().push(proxy);
+            self.1.notify_one();
+        }
+
+        fn handle_udp(
+            &self,
+            _flow: UdpFlow<'_>,
+            _payload: UdpPayload<'_>,
+            _reply: &Arc<dyn UdpReply>,
+        ) {
+        }
+    }
+
+    #[tokio::test]
+    async fn a_socks5_connect_goes_where_the_listener_that_let_it_in_sends_it() {
+        let listeners = Listeners::new();
+        let tasks = Tasks::current(Default::default(), Default::default());
+        let (before, after) = (Arc::new(Routes::default()), Arc::new(Routes::default()));
+        let socks = || socks_of(&[("user", "pass")]);
+        let addr = pinned(&listeners, socks, before.clone(), &tasks).await;
+        let mut client = greeted(addr).await;
+        client
+            .write_all(&[1, 4, b'u', b's', b'e', b'r', 4, b'p', b'a', b's', b's'])
+            .await
+            .unwrap();
+        let mut answer = [0u8; 2];
+        client.read_exact(&mut answer).await.unwrap();
+        assert_eq!(answer, [1, 0]);
+
+        let moved = vec![named_proxy(socks_of(&[("other", "word")]), addr, "B")];
+        let spec = ListenSpec::default();
+        let errors =
+            (listeners.reconcile_with(&spec, moved, after.clone(), None, tasks.clone())).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        client
+            .write_all(&[5, 1, 0, 1, 127, 0, 0, 1, 0, 80])
+            .await
+            .unwrap();
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).await.unwrap();
+        assert!(reply.is_empty(), "dropped unanswered, it closes: {reply:?}");
+        let handed = async {
+            tokio::select! {
+                () = before.1.notified() => {}
+                () = after.1.notified() => {}
+            }
+        };
+        timeout(Duration::from_secs(2), handed).await.unwrap();
+        assert_eq!(*before.0.lock().unwrap(), [Some("A".into())]);
+        assert!(after.0.lock().unwrap().is_empty());
         listeners.stop_all(&tasks).await;
     }
 

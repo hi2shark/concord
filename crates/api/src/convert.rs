@@ -64,7 +64,9 @@ pub use self::mesh::{mesh_ping, mesh_status};
 
 pub use self::module::{module_status, module_view};
 pub use self::probe::{outbound_ip, service_item};
-pub use self::profile::{profile_inspect, profile_outbounds};
+pub use self::profile::{
+    compose_rejected, compose_report, profile_inspect, profile_preview, rejected_at,
+};
 
 pub fn unix_millis(at: SystemTime) -> i64 {
     at.duration_since(UNIX_EPOCH).map_or(0, |elapsed| {
@@ -588,7 +590,7 @@ pub enum Blame {
 pub fn api_error(failure: Failure, blame: Blame) -> ApiError {
     let message = failure.to_string();
     match failure {
-        Failure::ConfigRejected { fell_back, .. } => ApiError::rejected(message, fell_back),
+        Failure::ConfigRejected { fell_back, at, .. } => rejected_at(message, fell_back, at),
         Failure::InvalidArguments(_) => ApiError::invalid_params(message),
         Failure::InvalidQuery(QueryError::Name) => ApiError::invalid_field("name", message),
         Failure::InvalidQuery(QueryError::Type) => ApiError::invalid_field("qtype", message),
@@ -598,8 +600,15 @@ pub fn api_error(failure: Failure, blame: Blame) -> ApiError {
         }
         Failure::EngineBusy(state) => ApiError::conflict(state, message),
         Failure::TeardownOwed => ApiError::conflict("teardown_owed", message),
+        Failure::NoSavedApply { damaged: None } => ApiError::conflict("accepted_absent", message),
+        Failure::NoSavedApply { damaged: Some(_) } => {
+            ApiError::conflict("accepted_damaged", message)
+        }
         Failure::ProviderUpdate { .. } => ApiError::rejected(message, false),
         Failure::RuleSet(err) => ApiError::rejected_because(err.code(), message),
+        Failure::Compose(err) => compose_rejected(&err, false),
+        Failure::HostEffectsOff => ApiError::conflict("host_effects", message),
+        Failure::NoRecipe => ApiError::conflict("no_recipe", message),
         Failure::Request {
             timed_out: true, ..
         } => ApiError::new(concord_proto::ErrorData::Timeout { after: None }, message),

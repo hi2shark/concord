@@ -1,9 +1,11 @@
 use concord_common::Origin;
-use concord_engine::{DelayTarget, NodeStateView, NodeView, SelectError, Selected, StatusRanges};
+use concord_engine::{
+    DelayTarget, NodeStateView, NodeView, SelectError, SelectFailure, Selected, StatusRanges,
+};
 use concord_proto::ApiError;
 use concord_proto::types::*;
 
-use super::{Control, data_error};
+use super::{Control, core_error, data_error};
 use crate::convert;
 use crate::stream::{EventStream, Subscription};
 use crate::watch as streams;
@@ -29,12 +31,17 @@ impl Control {
             .await
         {
             Ok(Selected { changed, seq }) => Ok(ProxySelectResult { changed, seq }),
-            Err(SelectError::NoGroup) => Err(ApiError::not_found("group", params.group)),
-            Err(SelectError::NoProxy) => Err(ApiError::not_found("proxy", params.proxy)),
-            Err(SelectError::NotSelectable) => Err(ApiError::conflict(
+            Err(SelectFailure::Refused(SelectError::NoGroup)) => {
+                Err(ApiError::not_found("group", params.group))
+            }
+            Err(SelectFailure::Refused(SelectError::NoProxy)) => {
+                Err(ApiError::not_found("proxy", params.proxy))
+            }
+            Err(SelectFailure::Refused(SelectError::NotSelectable)) => Err(ApiError::conflict(
                 "not_selectable",
                 format!("group {} is not selectable", params.group),
             )),
+            Err(SelectFailure::Unsaved(failure)) => Err(core_error(failure)),
         }
     }
 

@@ -146,6 +146,7 @@ pub(super) async fn start(list: Vec<u8>, names: &'static [&'static str]) -> Arc<
             sock_opts: SockOpts::default(),
             ipv6: true,
             store_fake_ip: false,
+            cache_entries: None,
             tasks: concord_common::Tasks::current(Default::default(), Default::default()),
             scripts: Arc::new(concord_common::scripts::ScriptSlot::default()),
             mesh: None,

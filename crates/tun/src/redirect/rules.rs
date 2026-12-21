@@ -16,6 +16,9 @@ pub(crate) const TABLE: &str = "concord";
 pub(crate) const UDP_ICMP: &str = "udp_icmp";
 pub(crate) const DNS_PROTOCOLS: &str = "dns_protocols";
 
+const INCLUDE_MAC: &str = "include_mac";
+const EXCLUDE_MAC: &str = "exclude_mac";
+
 const TCP: u8 = 6;
 const UDP: u8 = 17;
 const ICMP: u8 = 1;
@@ -54,6 +57,7 @@ pub(crate) struct Chain {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SetKind {
+    Mac(Vec<[u8; 6]>),
     Protocols(&'static [u8]),
     Addresses(Family, Vec<(u128, u128)>),
 }
@@ -85,6 +89,11 @@ pub(crate) enum Term {
     SaddrIn {
         family: Family,
         set: &'static str,
+    },
+    NonEthernet,
+    SourceMac {
+        set: &'static str,
+        inside: bool,
     },
     Iif(String),
     IifNot(String),
@@ -247,6 +256,17 @@ impl Inputs<'_> {
                 kind: SetKind::Protocols(&[TCP, UDP]),
             },
         ];
+        for (name, addresses) in [
+            (INCLUDE_MAC, &self.options.include_mac_address),
+            (EXCLUDE_MAC, &self.options.exclude_mac_address),
+        ] {
+            if !addresses.is_empty() {
+                sets.push(Set {
+                    name,
+                    kind: SetKind::Mac(addresses.clone()),
+                });
+            }
+        }
         let mut addresses = |name, family, ranges| {
             sets.push(Set {
                 name,
@@ -472,6 +492,25 @@ impl Inputs<'_> {
             rules.push(vec![Term::CtMark(marks.input()), Term::Return]);
         }
         self.interface_excludes(&mut rules);
+        if !self.options.include_mac_address.is_empty() {
+            rules.push(vec![Term::NonEthernet, Term::Return]);
+            rules.push(vec![
+                Term::SourceMac {
+                    set: INCLUDE_MAC,
+                    inside: false,
+                },
+                Term::Return,
+            ]);
+        }
+        if !self.options.exclude_mac_address.is_empty() {
+            rules.push(vec![
+                Term::SourceMac {
+                    set: EXCLUDE_MAC,
+                    inside: true,
+                },
+                Term::Return,
+            ]);
+        }
         self.port_excludes(&mut rules, &[TCP, UDP]);
         self.destination_excludes(&mut rules);
         self.dns(&mut rules, Hook::Prerouting, Term::Dnat);
@@ -586,6 +625,9 @@ mod tests {
                     write!(f, "{} daddr {address}", family_name(family))
                 }
                 Term::SaddrIn { family, set } => write!(f, "{} saddr @{set}", family_name(*family)),
+                Term::NonEthernet => write!(f, "iiftype != ether"),
+                Term::SourceMac { set, inside: true } => write!(f, "ether saddr @{set}"),
+                Term::SourceMac { set, .. } => write!(f, "ether saddr != @{set}"),
                 Term::Iif(name) => write!(f, "iifname {name}"),
                 Term::IifNot(name) => write!(f, "iifname != {name}"),
                 Term::Oif(name) => write!(f, "oifname {name}"),
@@ -981,6 +1023,39 @@ mod tests {
         let route = rules(&set, "output_udp_icmp");
         assert!(route.contains(&"l4proto udp sport 22 return".to_owned()));
         assert!(!route.contains(&"l4proto tcp sport 22 return".to_owned()));
+    }
+
+    #[test]
+    fn mac_filters_only_narrow_prerouting_before_dns_and_redirect() {
+        let mut o = options();
+        let base = build(&o, &excluding());
+        o.include_mac_address = vec![[1; 6], [2; 6]];
+        o.exclude_mac_address = vec![[2; 6]];
+        let filtered = build(&o, &excluding());
+        assert!(filtered.sets.contains(&Set {
+            name: INCLUDE_MAC,
+            kind: SetKind::Mac(o.include_mac_address.clone())
+        }));
+        assert!(filtered.sets.contains(&Set {
+            name: EXCLUDE_MAC,
+            kind: SetKind::Mac(o.exclude_mac_address.clone())
+        }));
+        let mut pre = rules(&filtered, "prerouting");
+        assert_eq!(
+            pre.drain(3..6).collect::<Vec<_>>(),
+            [
+                "iiftype != ether return",
+                "ether saddr != @include_mac return",
+                "ether saddr @exclude_mac return"
+            ]
+        );
+        assert_eq!(pre, rules(&base, "prerouting"));
+        for chain in base.chains.iter().filter(|c| c.name != "prerouting") {
+            assert!(filtered.chains.contains(chain));
+        }
+        o.include_mac_address.clear();
+        let pre = rules(&build(&o, &AddressSets::default()), "prerouting");
+        assert_eq!(pre[1], "ether saddr @exclude_mac return");
     }
 
     #[test]

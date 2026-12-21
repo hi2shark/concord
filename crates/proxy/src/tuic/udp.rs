@@ -153,25 +153,6 @@ impl Sender {
         }
     }
 
-    #[cfg(test)]
-    fn send_boxed<'a>(
-        &'a self,
-        data: &'a [u8],
-        dst: &'a Address,
-    ) -> concord_common::SendFuture<'a> {
-        concord_common::waiters::send_future(move |cx, ticket| {
-            self.poll_send_with(cx, ticket, data, dst)
-        })
-    }
-
-    #[cfg(test)]
-    async fn send(&self, data: &[u8], dst: &Address) -> io::Result<()> {
-        concord_common::waiters::send_future(move |cx, ticket| {
-            self.poll_send_with(cx, ticket, data, dst)
-        })
-        .await
-    }
-
     /// Aborts the writer task, dropping its unique receiver and waking parked senders.
     pub(crate) fn close(&self) {
         self.task.abort();
@@ -469,6 +450,25 @@ mod tests {
 
     use super::*;
     use crate::tuic::wire::Command;
+
+    impl Sender {
+        fn send_boxed<'a>(
+            &'a self,
+            data: &'a [u8],
+            dst: &'a Address,
+        ) -> concord_common::SendFuture<'a> {
+            concord_common::waiters::send_future(move |cx, ticket| {
+                self.poll_send_with(cx, ticket, data, dst)
+            })
+        }
+
+        async fn send(&self, data: &[u8], dst: &Address) -> io::Result<()> {
+            concord_common::waiters::send_future(move |cx, ticket| {
+                self.poll_send_with(cx, ticket, data, dst)
+            })
+            .await
+        }
+    }
 
     fn on_queue(queue: mpsc::Sender<Outbound>) -> Sender {
         Sender {

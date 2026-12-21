@@ -1,6 +1,8 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
+pub mod base;
 pub mod builtin;
+pub mod compose;
 pub mod crypt;
 pub mod dns;
 pub mod domain;
@@ -13,7 +15,6 @@ pub mod hosts;
 pub mod keys;
 pub mod lenient;
 pub mod listener;
-pub mod merge;
 pub mod mesh;
 pub mod mitm;
 pub mod net;
@@ -36,11 +37,8 @@ pub mod yaml;
 
 pub type Map = serde_json::Map<String, serde_json::Value>;
 
+pub use base::{ProfileBase, ProfileOutbound, is_match_rule, profile_base};
 pub use error::{ConfigError, Result};
-pub use merge::{
-    ProfileBase, ProfileOutbound, ProfileOutbounds, is_match_rule, merge_document, merge_profile,
-    profile_base, profile_outbounds,
-};
 pub use mitm::MitmDef;
 pub use profile::{LoadOptions, Profile, load, load_raw, load_str};
 pub use provider::parse_provider_content_bounded;

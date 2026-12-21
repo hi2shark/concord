@@ -484,7 +484,7 @@ impl<'a> Sim<'a> {
     }
 
     fn refresh(&mut self) {
-        self.view = CandidateView::from_health(self.members, &self.health, &self.url);
+        self.view = CandidateView::from_health_within(self.members, &self.health, &self.url, 0);
     }
 
     fn attempt(&mut self, id: u64, node: usize, t: u64) {
@@ -730,7 +730,7 @@ fn replay(scenario: &Scenario, seeds: u64) -> Totals {
     let url = TestUrl::new("http://probe.test/").unwrap();
     for seed in 1..=seeds {
         let health: Vec<NodeHealth> = names.iter().map(|_| NodeHealth::default()).collect();
-        let view = CandidateView::from_health(&members, &health, &url);
+        let view = CandidateView::from_health_within(&members, &health, &url, 0);
         let mut sim = Sim {
             scenario,
             seed,

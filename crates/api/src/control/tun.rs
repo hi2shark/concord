@@ -1,6 +1,6 @@
 #[cfg(unix)]
 use concord_engine::InheritedTun;
-use concord_engine::TunStartError;
+use concord_engine::{TunOwner, TunStartError};
 use concord_proto::ApiError;
 use concord_proto::types::*;
 
@@ -67,7 +67,7 @@ impl Control {
 
     pub(super) async fn tun_stop(&self, _params: Empty) -> Result<Empty, ApiError> {
         self.require_initialized()?;
-        if self.engine.is_android() {
+        if self.engine.host().tun == TunOwner::Host {
             #[cfg(unix)]
             {
                 self.fds.clear();

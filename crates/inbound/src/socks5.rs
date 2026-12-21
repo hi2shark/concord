@@ -6,13 +6,19 @@ use concord_common::addr::unmap;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::ctx::dst_address;
-use crate::spec::{AuthMode, Authenticated, CredentialPolicy};
+use crate::spec::{Asks, Authenticated};
+
+mod answer;
+
+pub(crate) use answer::Answering;
 
 const ATYP_IPV4: u8 = 1;
 const ATYP_DOMAIN: u8 = 3;
 const ATYP_IPV6: u8 = 4;
 const CMD_CONNECT: u8 = 1;
 const CMD_UDP_ASSOCIATE: u8 = 3;
+const METHOD_PASSWORD: u8 = 2;
+const METHOD_NONE_ACCEPTABLE: u8 = 0xff;
 pub(crate) const REP_GENERAL_FAILURE: u8 = 1;
 pub(crate) const REP_NOT_ALLOWED: u8 = 2;
 pub(crate) const REP_COMMAND_NOT_SUPPORTED: u8 = 7;
@@ -133,20 +139,11 @@ async fn read_wire_addr<S: AsyncRead + Unpin>(io: &mut S) -> io::Result<WireAddr
     }
 }
 
-async fn read_addr<S: AsyncRead + Unpin>(io: &mut S) -> io::Result<Address> {
-    match read_wire_addr(io).await? {
-        WireAddr::Socket(sock) => Ok(Address::from(sock)),
-        WireAddr::Domain(name, _) if name.is_empty() => Err(refused("empty domain name")),
-        WireAddr::Domain(name, port) => Ok(dst_address(&name, port)),
-        WireAddr::UnsupportedAtyp => Err(refused("address type not supported")),
-    }
-}
-
-async fn read_udp_bind_target<S: AsyncRead + Unpin>(io: &mut S) -> io::Result<UdpBindTarget> {
-    Ok(match read_wire_addr(io).await? {
+fn udp_bind_target(addr: WireAddr) -> UdpBindTarget {
+    match addr {
         WireAddr::Socket(sock) => UdpBindTarget::Socket(sock),
         WireAddr::Domain(..) | WireAddr::UnsupportedAtyp => UdpBindTarget::UnsupportedAtyp,
-    })
+    }
 }
 
 async fn reject_auth<S: AsyncWrite + Unpin, T>(io: &mut S) -> io::Result<T> {
@@ -155,14 +152,19 @@ async fn reject_auth<S: AsyncWrite + Unpin, T>(io: &mut S) -> io::Result<T> {
     Err(refused("auth failed"))
 }
 
-/// `transport/socks5.ServerHandshake`: password auth is selected whenever required or
-/// when the client offers only method `0x02`; any other command, or an unknown address
-/// type on CONNECT, closes with no reply. UDP ASSOCIATE preserves wire ATYP so
-/// unsupported types receive `0x08`.
-pub(crate) async fn server_handshake<S>(
+async fn reject_request<S: AsyncWrite + Unpin, T>(
     io: &mut S,
-    creds: CredentialPolicy<'_>,
-) -> io::Result<Request>
+    rep: u8,
+    message: &'static str,
+) -> io::Result<T> {
+    reply_error(io, rep).await?;
+    Err(refused(message))
+}
+
+/// `transport/socks5.ServerHandshake`: password auth is selected whenever required or
+/// when the client offers only method `0x02`. UDP ASSOCIATE preserves wire ATYP so
+/// unsupported types receive `0x08`.
+pub(crate) async fn server_handshake<S>(io: &mut S, creds: impl Asks) -> io::Result<Request>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -175,7 +177,12 @@ where
         .ok_or_else(|| refused("invalid method count"))?;
     io.read_exact(methods).await?;
 
-    let auth = if matches!(creds.mode(), AuthMode::Required(_)) || methods == [2] {
+    if creds.requires() && !methods.contains(&METHOD_PASSWORD) {
+        io.write_all(&[5, METHOD_NONE_ACCEPTABLE]).await?;
+        io.flush().await?;
+        return Err(refused("no acceptable authentication method"));
+    }
+    let auth = if creds.requires() || methods == [METHOD_PASSWORD] {
         io.write_all(&[5, 2]).await?;
         io.flush().await?;
         let mut header = [0u8; 2];
@@ -214,13 +221,22 @@ where
 
     let mut request = [0u8; 3];
     io.read_exact(&mut request).await?;
-    let command = match request[1] {
-        CMD_CONNECT => Command::Connect(read_addr(io).await?),
-        CMD_UDP_ASSOCIATE => Command::UdpAssociate(read_udp_bind_target(io).await?),
-        _ => {
-            read_addr(io).await?;
-            return Err(refused("command not supported"));
+    let command = match (request[1], read_wire_addr(io).await?) {
+        (CMD_CONNECT, WireAddr::Socket(sock)) => Command::Connect(Address::from(sock)),
+        (CMD_CONNECT, WireAddr::Domain(name, _)) if name.is_empty() => {
+            return Err(refused("empty domain name"));
         }
+        (CMD_CONNECT, WireAddr::Domain(name, port)) => Command::Connect(dst_address(&name, port)),
+        (CMD_CONNECT, WireAddr::UnsupportedAtyp) => {
+            return reject_request(
+                io,
+                REP_ADDRESS_TYPE_NOT_SUPPORTED,
+                "address type not supported",
+            )
+            .await;
+        }
+        (CMD_UDP_ASSOCIATE, addr) => Command::UdpAssociate(udp_bind_target(addr)),
+        _ => return reject_request(io, REP_COMMAND_NOT_SUPPORTED, "command not supported").await,
     };
 
     Ok(Request { command, auth })
@@ -301,7 +317,7 @@ pub(crate) fn decode_udp(packet: &[u8]) -> Option<(Address, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spec::{ListenSpec, Policy};
+    use crate::spec::{CredentialPolicy, ListenSpec, Policy};
 
     fn policy(user: &str, pass: &str) -> Policy {
         Policy::from_spec(&ListenSpec {
@@ -420,13 +436,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bind_and_unknown_address_types_close_without_a_reply() {
-        let (result, reply) = run(&[5, 1, 0, 5, 2, 0, 1, 1, 2, 3, 4, 0, 80], None).await;
-        assert!(result.is_err());
-        assert_eq!(reply, [5, 0]);
-        let (result, reply) = run(&[5, 1, 0, 5, 1, 0, 9, 1, 2, 3, 4, 0, 80], None).await;
-        assert!(result.is_err());
-        assert_eq!(reply, [5, 0]);
+    async fn bind_unknown_commands_and_unknown_address_types_get_their_reply_codes() {
+        for (request, rep) in [
+            (&[5, 2, 0, 1, 1, 2, 3, 4, 0, 80][..], 7),
+            (&[5, 9, 0, 9, 1, 2, 3, 4, 0, 80], 7),
+            (&[5, 1, 0, 9, 1, 2, 3, 4, 0, 80], 8),
+        ] {
+            let mut wire = vec![5, 1, 0];
+            wire.extend_from_slice(request);
+            let (result, reply) = run(&wire, None).await;
+            assert!(result.is_err());
+            assert_eq!(reply, [5, 0, 5, rep, 0, 1, 0, 0, 0, 0, 0, 0], "{request:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn required_auth_without_a_password_method_is_answered_0xff() {
+        let policy = policy("u", "p");
+        let auth = policy.authenticator(std::net::Ipv4Addr::LOCALHOST.into());
+        for greeting in [&[5, 1, 0][..], &[5, 2, 0, 1]] {
+            let (result, reply) = run(greeting, auth).await;
+            assert!(result.is_err());
+            assert_eq!(reply, [5, 0xff], "{greeting:?}");
+        }
     }
 
     #[tokio::test]

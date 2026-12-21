@@ -6,9 +6,9 @@ use std::net::SocketAddr;
 use concord_config::listener::{ClientAuth, ListenerKind, TcpSecurity};
 use concord_config::{Cause, Level, LoadOptions, Platform, Profile, Warning, load_str};
 
-use Platform::{Android, Linux, Macos, Windows};
+use Platform::{Android, Ios, Linux, Macos, Ohos, Windows};
 
-const EVERYWHERE: &[Platform] = &[Linux, Android, Macos, Windows];
+const EVERYWHERE: &[Platform] = &[Linux, Android, Macos, Windows, Ios, Ohos];
 const DESKTOP: &[Platform] = &[Linux, Macos, Windows];
 const LINUX: &[Platform] = &[Linux];
 const NOWHERE: &[Platform] = &[];
@@ -695,4 +695,111 @@ fn android_leaves_alone_what_it_can_open_and_what_is_off() {
         let text = format!("dns: {{enable: true, listen: '{listen}'}}\n");
         assert_eq!(loaded(&text, Android).dns.listen, "", "{listen}");
     }
+}
+
+#[test]
+fn platforms_are_grouped_by_kernel_and_by_who_owns_the_tun() {
+    for platform in Platform::ALL {
+        let (linux_kernel, host_owns_tun) = match platform {
+            Linux => (true, false),
+            Android | Ohos => (true, true),
+            Ios => (false, true),
+            Macos | Windows => (false, false),
+        };
+        assert_eq!(platform.linux_kernel(), linux_kernel, "{platform:?}");
+        assert_eq!(platform.host_owns_tun(), host_owns_tun, "{platform:?}");
+    }
+}
+
+#[test]
+fn mac_lists_apply_only_to_linux_auto_redirect() {
+    let active = "enable: true, auto-route: true, auto-redirect: true";
+    let linux = LoadOptions {
+        platform: Linux,
+        ..LoadOptions::default()
+    };
+    for key in ["include-mac-address", "exclude-mac-address"] {
+        for bad in [
+            "false",
+            "{}",
+            "'020000000001'",
+            "[1]",
+            "[null]",
+            "['00:00:00:00:00:01', '00-00:00:00:00:02']",
+            "['xyz']",
+            "['0000.0000.000g']",
+            "['0102030405']",
+        ] {
+            let text = format!("tun: {{{active}, {key}: {bad}}}");
+            assert!(
+                load_str(&text, &linux)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(key),
+                "{text}"
+            );
+        }
+        for (platform, flags) in [
+            (Macos, active),
+            (Android, active),
+            (Linux, "enable: false, auto-redirect: true"),
+            (Linux, "enable: true, auto-redirect: false"),
+            (
+                Linux,
+                "enable: true, auto-redirect: true, auto-route: false",
+            ),
+        ] {
+            let profile = loaded(&format!("tun: {{{flags}, {key}: ['bad']}}"), platform);
+            assert!(
+                profile
+                    .warnings()
+                    .iter()
+                    .any(|w| w.path() == format!("tun.{key}"))
+            );
+            assert!(
+                profile.tun.include_mac_address.is_empty()
+                    && profile.tun.exclude_mac_address.is_empty()
+            );
+        }
+    }
+    let text = format!(
+        "tun: {{{active}, include-mac-address: ['02:ab:00:00:00:01', '02-AB-00-00-00-01', '02ab.0000.0001', '02ab00000001'], exclude-mac-address: ['02ab00000001']}}"
+    );
+    let profile = loaded(&text, Linux);
+    assert_eq!(profile.tun.include_mac_address, [[2, 0xab, 0, 0, 0, 1]]);
+    assert_eq!(
+        profile.tun.exclude_mac_address,
+        profile.tun.include_mac_address
+    );
+    assert!(profile.warnings().is_empty());
+    let empty = loaded(
+        &format!("tun: {{{active}, include-mac-address: [], exclude-mac-address: []}}"),
+        Linux,
+    );
+    assert_eq!(empty.tun, loaded(&format!("tun: {{{active}}}"), Linux).tun);
+    assert!(empty.warnings().is_empty());
+}
+
+#[test]
+fn long_mac_addresses_are_reported_without_truncation() {
+    let profile = loaded(
+        "tun: {enable: true, auto-redirect: true, include-mac-address: ['01:02:03:04:05:06:07:08'], exclude-mac-address: ['0000.0000.0000.0000.0000.0000.0000.0000.0000.0000', '112233445566']}",
+        Linux,
+    );
+    assert!(profile.tun.include_mac_address.is_empty());
+    assert_eq!(
+        profile.tun.exclude_mac_address,
+        [[0x11, 0x22, 0x33, 0x44, 0x55, 0x66]]
+    );
+    let warnings = profile.warnings();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.path() == "tun.include-mac-address" && w.message().contains("wider"))
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.path() == "tun.exclude-mac-address" && w.message().contains("ignored"))
+    );
 }

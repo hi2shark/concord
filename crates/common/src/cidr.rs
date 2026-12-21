@@ -17,6 +17,60 @@ pub fn parse_prefix(text: &str) -> Option<(IpAddr, u8)> {
     (bits <= max).then_some((addr, bits))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct IpCidr {
+    pub addr: IpAddr,
+    pub prefix: u8,
+}
+
+impl IpCidr {
+    pub fn parse(text: &str) -> Option<IpCidr> {
+        parse_prefix(text).map(|(addr, prefix)| IpCidr { addr, prefix })
+    }
+
+    pub fn is_ipv4(&self) -> bool {
+        self.addr.is_ipv4()
+    }
+
+    /// An address of the other family is never inside; an IPv4-mapped one is not unmapped here.
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (self.addr, ip) {
+            (IpAddr::V4(net), IpAddr::V4(ip)) => {
+                u32::from(net) & mask_v4(self.prefix) == u32::from(ip) & mask_v4(self.prefix)
+            }
+            (IpAddr::V6(net), IpAddr::V6(ip)) => {
+                u128::from(net) & mask_v6(self.prefix) == u128::from(ip) & mask_v6(self.prefix)
+            }
+            _ => false,
+        }
+    }
+}
+
+impl std::fmt::Display for IpCidr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.addr, self.prefix)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvalidCidr;
+
+impl std::fmt::Display for InvalidCidr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("invalid prefix")
+    }
+}
+
+impl std::error::Error for InvalidCidr {}
+
+impl std::str::FromStr for IpCidr {
+    type Err = InvalidCidr;
+
+    fn from_str(text: &str) -> Result<Self, InvalidCidr> {
+        IpCidr::parse(text).ok_or(InvalidCidr)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IpCidrSet {
     v4: Vec<(u32, u32)>,

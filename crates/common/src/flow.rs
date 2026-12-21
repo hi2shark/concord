@@ -21,6 +21,16 @@ pub trait FlowHandler: Send + Sync + 'static {
         self.handle_tcp(meta, stream);
     }
 
+    /// [`handle_tcp`](Self::handle_tcp) for a flow whose client waits to hear whether it
+    /// connects; the default only hands the flow to `handle_tcp`. `stream` answers success on
+    /// its first read, write or flush, so a handler that dials first does none of these until
+    /// the dial is done. For a stream it could not connect, it refuses `answer` with the dial's
+    /// error and then shuts `stream` down, which sends the refusal while no reply has begun; a
+    /// stream dropped instead only closes.
+    fn handle_tcp_answering(&self, meta: FlowMeta, stream: BoxStream, _answer: Box<dyn Answer>) {
+        self.handle_tcp(meta, stream);
+    }
+
     /// `reply` is borrowed: a handler clones it only when it keeps a different one.
     fn handle_udp(&self, flow: UdpFlow<'_>, payload: UdpPayload<'_>, reply: &Arc<dyn UdpReply>);
 
@@ -69,6 +79,12 @@ pub trait UdpAssoc: Send + Sync + 'static {
 
 /// Puts the echo reply for one request on the device.
 pub type IcmpAnswer = Box<dyn FnOnce() + Send>;
+
+/// What an inbound tells its client when the flow it handed off cannot connect, as a SOCKS5
+/// reply code (sing `protocol/socks/lazy.go`).
+pub trait Answer: Send + 'static {
+    fn refuse(&self, err: &io::Error);
+}
 
 pub trait UdpReply: Send + Sync + 'static {
     /// `from` is the address the application sent to, restored from fake-ip.

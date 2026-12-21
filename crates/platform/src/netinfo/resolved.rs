@@ -5,7 +5,7 @@ const STUBS: [IpAddr; 2] = [
     IpAddr::V4(Ipv4Addr::new(127, 0, 0, 54)),
 ];
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_host)]
 pub fn system_upstreams(tun: &[IpAddr]) -> Option<Vec<SocketAddr>> {
     let uplinks = || super::read_servers("/run/systemd/resolve/resolv.conf");
     servers(super::system_dns(), uplinks, tun)
@@ -31,9 +31,7 @@ fn servers(
             servers = uplinks;
         }
     }
-    let named = !servers.is_empty();
-    servers.retain(|server| !owned(server));
-    (!named || !servers.is_empty()).then_some(servers)
+    super::without_tun(servers, tun)
 }
 
 #[cfg(test)]

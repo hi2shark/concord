@@ -113,6 +113,7 @@ impl Engine {
             applied.stop.cancel();
         }
         self.set_applied(&mut state, None);
+        *self.accepted.lock().await = None;
         self.warnings.store(Arc::default());
         self.shared.proxy_tasks.stop();
         self.table.close_all();

@@ -225,17 +225,15 @@ fn replace_captures<'t, C>(
     Ok(out.text)
 }
 
-mod respell;
-
 pub fn compile_pattern(pattern: &str, ignore_case: bool) -> Result<Matcher> {
     compile_as_written(pattern, ignore_case).or_else(|err| {
-        respell::for_search(pattern, ignore_case)
-            .map(Matcher::Plain)
+        escape_class_literals(pattern)
+            .and_then(|escaped| compile_as_written(&escaped, ignore_case).ok())
             .ok_or(err)
     })
 }
 
-pub(super) fn compile_as_written(pattern: &str, ignore_case: bool) -> Result<Matcher> {
+fn compile_as_written(pattern: &str, ignore_case: bool) -> Result<Matcher> {
     let translated = translate_class_subtraction(pattern);
     let plain = regex::RegexBuilder::new(&translated)
         .case_insensitive(ignore_case)
@@ -251,9 +249,98 @@ pub(super) fn compile_as_written(pattern: &str, ignore_case: bool) -> Result<Mat
             };
             fancy_regex::Regex::new(&source)
                 .map(Matcher::Fancy)
-                .map_err(|err| ConfigError::new(format!("error parsing regexp: {err}")))
+                .map_err(|err| {
+                    ConfigError::new(format!("error parsing regexp: {err} in `{pattern}`"))
+                })
         }
     }
+}
+
+/// regexp2 v1.12.0 `syntax/parser.go::scanCharSet` reads a `-` after a class escape and a `[` that
+/// opens no subtraction as literals, which `regex` rejects.
+fn escape_class_literals(pattern: &str) -> Option<String> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = String::with_capacity(pattern.len() + 8);
+    let mut i = 0;
+    while let Some(&c) = chars.get(i) {
+        if c == '[' {
+            out.push(c);
+            i = escape_class(&chars, i + 1, &mut out);
+        } else {
+            let item = item_at(&chars, i);
+            out.extend(item);
+            i += item.len();
+        }
+    }
+    (out != pattern).then_some(out)
+}
+
+fn escape_class(chars: &[char], mut i: usize, out: &mut String) -> usize {
+    if chars.get(i) == Some(&'^') {
+        out.push('^');
+        i += 1;
+    }
+    let mut first = true;
+    let mut in_range = false;
+    while let Some(&c) = chars.get(i) {
+        if c == ']' && !first {
+            out.push(c);
+            return i + 1;
+        }
+        let item = item_at(chars, i);
+        i += item.len();
+        if is_set_escape(item) {
+            out.extend(item);
+        } else if in_range {
+            in_range = false;
+            if item == ['['] {
+                out.push('[');
+                i = escape_class(chars, i, out);
+            } else {
+                push_class_item(item, out);
+            }
+        } else if chars.get(i) == Some(&'-') && chars.get(i + 1).is_some_and(|&next| next != ']') {
+            push_class_item(item, out);
+            out.push('-');
+            i += 1;
+            in_range = true;
+        } else if item == ['-'] && chars.get(i) == Some(&'[') && !first {
+            out.push_str("-[");
+            i = escape_class(chars, i + 1, out);
+        } else {
+            push_class_item(item, out);
+        }
+        first = false;
+    }
+    i
+}
+
+fn push_class_item(item: &[char], out: &mut String) {
+    if let [c @ ('[' | ']' | '-' | '^' | '&' | '~')] = item {
+        out.push('\\');
+        out.push(*c);
+    } else {
+        out.extend(item);
+    }
+}
+
+fn item_at(chars: &[char], i: usize) -> &[char] {
+    let rest = chars.get(i..).unwrap_or_default();
+    let len = match rest {
+        ['\\', 'p' | 'P' | 'x', '{', ..] => rest
+            .iter()
+            .position(|&c| c == '}')
+            .map_or(rest.len(), |end| end + 1),
+        ['\\', 'p' | 'P', _, ..] => 3,
+        ['\\', _, ..] => 2,
+        _ => 1,
+    };
+    rest.get(..len).unwrap_or(rest)
+}
+
+/// A class escape, or `\-`: regexp2 adds it whole and never starts a range from it.
+fn is_set_escape(item: &[char]) -> bool {
+    matches!(item, ['\\', c, ..] if "dDsSwWpP-".contains(*c))
 }
 
 fn translate_class_subtraction(pattern: &str) -> String {
@@ -519,41 +606,7 @@ mod tests {
             (r"^[\w-&&]$", &["&", "-", "a"], &["."]),
             (r"^[\s-~~]$", &["~", " ", "-"], &["a"]),
             (r"^[\w-[a]]$", &["b"], &["a", "-"]),
-            (r"^[\d-.A-\x{42}--z]$", &["/", "D", "5"], &["!"]),
-            (r"^[\d-.A-\x42--z]$", &["/", "D", "5"], &["!"]),
-            (r"^[\d-.A-\u0042--z]$", &["/", "D", "5"], &["!"]),
             (r"^[\p{L}-[a]]$", &["b"], &["a", "-"]),
-            (
-                r"(?m)^(?:x|y)[\w-.]{2}?\d*?$",
-                &["x-.", "Y.-5", "x-.55"],
-                &["z-.", "x-", "x-.a"],
-            ),
-            (r"^[\d-.]$", &["5", "5\n"], &["5\r\n", "5\n\n", "5\nx"]),
-            (r"(?m:^[\d-.]$)", &["x\n5\ny"], &["x\n5\r\ny"]),
-            (r"(?m)^(?-m:[\d-.]$)", &["x\n5\n"], &["x\n5\ny"]),
-            (r"(?m)^(?-m:[\d-.])$", &["x\n5\ny"], &["5\r\n"]),
-            (r"^(?:(?m)[\d-.])$", &["5\n"], &["5\nx"]),
-            (r"^[\d-.](?:){2}$", &["5\n"], &["5x"]),
-            (r"^[\d-.]\$[$]$", &["5$$\n"], &["5"]),
-            (r"^[\d-.].$", &["5\r\n"], &["5\n"]),
-            (r"^(?s:[\d-.].)$", &["5\n"], &["5"]),
-            (r"^[\w-.]$", &["\u{200d}", "\u{0300}"], &["\u{93e}", "Ⅰ"]),
-            (r"^[^\W-.]$", &["\u{0300}", "\u{200c}"], &["\u{93e}", "-"]),
-            (
-                r"^[\d-.]\W\w\D\d$",
-                &["5\u{93e}iA\u{0660}"],
-                &["5\u{93e}i\u{0660}1"],
-            ),
-            (r"^[\p{L}-.]\P{L}$", &["\u{03b1}1"], &["A\u{03b1}"]),
-            (r"^[\d-.]isk$", &["5İSK"], &["5iſk"]),
-            (r"^[\d-.][A-Z][^i]$", &["5İſ", "5Kx"], &["5ſx", "5aİ"]),
-            (r"^(?-i:[\d-.]s)i$", &["5sİ"], &["5SI"]),
-            (r"^[\d-.]\<x\>$", &["5<x>"], &["5x"]),
-            (r"^[\d-.]\n\t\x41\u0042$", &["5\n\tab"], &["5ntab"]),
-            (r"^[\d-.]\pL\p{Nd}$", &["5A1"], &["512"]),
-            (r"^[\d-.]\r$", &["5\r\n"], &["5\n"]),
-            (r"^[\d-.][\--a]$", &["5-", "5a"], &["50"]),
-            (r"^[\d-.]{1,2}?$", &["5\n", "55"], &["555"]),
         ];
         for (pattern, hits, misses) in accepted {
             let matcher =
@@ -574,44 +627,6 @@ mod tests {
     }
 
     #[test]
-    fn filter_anchors_and_case_follow_their_scope() {
-        let filter = CompiledFilter::compile(r"^(?i:[\d-.]i)s$").unwrap();
-        assert!(filter.is_match("5İs\n"));
-        assert!(!filter.is_match("5iS"));
-        assert!(!filter.is_match("5is\nx"));
-        let filter = CompiledFilter::compile(r"^[\d-.]é$").unwrap();
-        assert!(filter.is_match("5é\n"));
-        assert!(!filter.is_match("5É"));
-    }
-
-    #[test]
-    fn retries_use_the_same_unicode_tables_as_the_first_compile() {
-        for set in [
-            r"\w", r"\W", r"\d", r"\D", r"\p{L}", r"\P{L}", r"\p{Nd}", r"\P{Nd}", r"\s", r"\S",
-        ] {
-            let direct = compile_as_written(&format!("^HK{set}$"), false).unwrap();
-            let in_class = format!("^HK[{set}-.]+$");
-            assert!(compile_as_written(&in_class, false).is_err(), "{in_class}");
-            let retried = compile_pattern(&in_class, false).unwrap();
-            let outside = compile_pattern(&format!(r"^[\d-.]{set}$"), false).unwrap();
-            for c in [
-                '\u{323b0}',
-                '\u{88f}',
-                '\u{1acf}',
-                '\u{11de0}',
-                '\u{1c89}',
-                '\u{10d40}',
-                '\u{2003}',
-            ] {
-                let name = format!("HK{c}");
-                let expected = direct.is_match(&name);
-                assert_eq!(retried.is_match(&name), expected, "{in_class} {c:?}");
-                assert_eq!(outside.is_match(&format!("5{c}")), expected, "{set} {c:?}");
-            }
-        }
-    }
-
-    #[test]
     fn a_pattern_that_compiles_as_written_keeps_its_reading() {
         let matcher = compile_pattern(r"^[a[b]]$", true).unwrap();
         assert!(matcher.is_match("a") && matcher.is_match("b"));
@@ -619,46 +634,15 @@ mod tests {
     }
 
     #[test]
-    fn a_class_it_cannot_respell_keeps_the_original_error() {
-        for pattern in [
-            r"^[\d-.\x{+41}]$",
-            r"^[\d-.]$\n",
-            r"^[\d-.]($)*",
-            r"^[\d-.](?:){2147483647}$",
-            r"^[\d-.](?:){2147483648}$",
-            r"^[\d-.]\p{Alphabetic}",
-            r"^[\p{Alphabetic}-.]$",
-            r"^[\d-.]é$",
-            r"^[\d-.é]$",
-            r"^[\W-.\s]$",
-            r"^(?:[\W-.]|\s)$",
-            r"^[\d-.](?i)?$",
-            r"^[\d-.a-[b]c]$",
-            r"^[^\d-.-[a]]$",
-            r"^[\d-.a-z-[b]]$",
-            r"^[\d-.[:alpha:]]$",
-            r"^[\d-.[:alpha:]$",
-            r"^[\d-.$-\-]$",
-            r"^[\d-.\k<a>]$",
-            r"^[\d-.\u{42}]$",
-            r"^[\d-.\U00000042]$",
-            r"^[\d-.\_]$",
-            r"^(?#[)[\d-.]$",
-            r"(?x)^[\w-.]$",
-            r"^(?ix:[)[\d-.])$",
-            r"(?U)^(?=([\d-.]+))\1$",
-            r"(?R)^[\d-.]+$",
-            r"^[\d-.]\_$",
-            r"^[\d-.]++$",
-            r"^[\d-.]{2,x}$",
-            r"^[\d-.]{2,1}$",
-            r"^[\d-.]{2,1}?$",
-            r"^[\d-.]{2147483648}$",
-            r"^[\d-.",
-        ] {
-            let original = compile_as_written(pattern, true).unwrap_err().to_string();
-            let error = compile_pattern(pattern, true).unwrap_err().to_string();
-            assert_eq!(error, original, "{pattern}");
+    fn a_pattern_neither_reading_compiles_is_refused_naming_it() {
+        for pattern in [r"(?n)a", r"[a-\w]", r"[\w-\."] {
+            for ignore_case in [false, true] {
+                let error = compile_pattern(pattern, ignore_case)
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.starts_with("error parsing regexp: "), "{error}");
+                assert!(error.ends_with(&format!(" in `{pattern}`")), "{error}");
+            }
         }
     }
 

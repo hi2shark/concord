@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use concord_common::sync::lock;
 use concord_common::{CoreEvent, CoreOptions, EventSink, RouteStamp};
-use concord_engine::{Engine, EngineConfig, SetupRequest, UpdateRequest};
+use concord_engine::{Engine, EngineConfig, GeneralPatch, SetupRequest};
 use concord_platform::NativePlatform;
 use concord_test_support::eventually;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -42,7 +42,7 @@ impl Rig {
         let stamps = Arc::new(Stamps::default());
         let engine = Engine::new(EngineConfig {
             sink: stamps.clone(),
-            android: false,
+            host: concord_engine::HostProfile::native(),
             platform: Arc::new(NativePlatform::new()),
         });
         let home = tempfile::tempdir().unwrap();
@@ -175,10 +175,11 @@ async fn repeating_a_mode_moves_the_route_once_and_a_pick_never_moves_the_epoch(
     let before = rig.stamp();
 
     for _ in 0..2 {
-        let request = UpdateRequest {
+        let request = GeneralPatch {
             mode: Some(concord_common::TunnelMode::Global),
-            ..UpdateRequest::default()
-        };
+            ..GeneralPatch::default()
+        }
+        .into();
         rig.engine.update(request).await.unwrap();
     }
     let after_mode = rig.stamp();

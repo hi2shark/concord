@@ -58,6 +58,12 @@ impl Control {
         &self,
         params: MeshExitNodeParams,
     ) -> Result<Empty, ApiError> {
+        if self.host_owned() {
+            return Err(ApiError::unsupported_capability(
+                "exit_node_live",
+                "the host sets the exit node with the config it applies",
+            ));
+        }
         let mesh = self.mesh(params.network);
         mesh.control
             .set_exit_node(&params.exit_node)
@@ -243,13 +249,21 @@ mod tests {
     }
 
     fn control_with(tailnet: Arc<dyn MeshControl>) -> Arc<Control> {
+        control_owning(tailnet, false)
+    }
+
+    fn control_owning(tailnet: Arc<dyn MeshControl>, profile_controller: bool) -> Arc<Control> {
         let bus = EventBus::new();
         let engine = Engine::new(EngineConfig {
             sink: bus.clone(),
-            android: false,
+            host: concord_engine::HostProfile::native(),
             platform: Arc::new(NativePlatform::new()),
         });
-        Control::with_mesh(engine, tailnet, bus, ControlOptions::default())
+        let options = ControlOptions {
+            profile_controller,
+            ..ControlOptions::default()
+        };
+        Control::with_mesh(engine, tailnet, bus, options)
     }
 
     #[tokio::test]
@@ -346,8 +360,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn under_a_host_the_exit_node_changes_only_with_an_apply() {
+        let tailnet = Tailnet::waiting_for_login();
+        let err = control_with(tailnet.clone())
+            .mesh_set_exit_node(MeshExitNodeParams {
+                network: MeshNetwork::Tailscale,
+                exit_node: "b".into(),
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err.data, ErrorData::Unsupported { capability: Some(capability), .. } if capability == "exit_node_live"),
+            "{err:?}"
+        );
+        assert!(lock(&tailnet.asked).is_empty());
+    }
+
+    #[tokio::test]
     async fn a_failed_exit_change_reports_the_network_unavailable() {
-        let err = control_with(Arc::new(Keyed))
+        let err = control_owning(Arc::new(Keyed), true)
             .mesh_set_exit_node(MeshExitNodeParams {
                 network: MeshNetwork::Tailscale,
                 exit_node: "auto:any".into(),
@@ -395,7 +426,7 @@ mod tests {
     #[tokio::test]
     async fn controls_validate_inputs_and_map_timeouts() {
         let tailnet = Tailnet::waiting_for_login();
-        let control = control_with(tailnet.clone());
+        let control = control_owning(tailnet.clone(), true);
 
         control
             .mesh_set_exit_node(MeshExitNodeParams {

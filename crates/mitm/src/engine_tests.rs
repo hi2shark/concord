@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use concord_common::intercept::{ConnMark, Offer};
+use concord_common::intercept::{ConnMark, FlowName, Offer};
 use concord_common::sync::lock;
 use concord_common::{Address, ConnStep, InboundKind};
 use serde_json::json;
@@ -451,7 +451,7 @@ async fn request_body_mock_exceeding_rewrite_cap_preserves_mock_content_length()
 }
 
 #[tokio::test]
-async fn diagnostics_say_nothing_a_url_or_a_head_carries() {
+async fn diagnostics_report_map_local_and_cross_host_rewrites() {
     let said = Diagnostics::installed();
     let (_server, rig) = rig(api_or_echo(), true, &["http/1.1"]).await;
     let errors = rig
@@ -492,9 +492,11 @@ async fn diagnostics_say_nothing_a_url_or_a_head_carries() {
         client.send(request).await.unwrap();
     }
     let said = said.text();
-    assert!(said.contains("[MITM] map local example.test"), "{said}");
+    assert!(
+        said.contains("[MITM] map local https://example.test/local?token=k9mark"),
+        "{said}"
+    );
     assert!(said.contains("named another host"), "{said}");
-    assert!(!said.contains("k9mark"), "{said}");
 }
 
 #[tokio::test]
@@ -1033,11 +1035,13 @@ async fn reads_the_server_name_when_only_the_address_is_known() {
     assert_eq!(client.get("/p").await.text(), "example.test|/p||");
     let (dialed, _) = lock(&rig.dialer.flows)[0].clone();
     assert_eq!(
-        (dialed.dst_ip, dialed.host.as_deref(), dialed.sniffed),
+        (dialed.dst_ip, dialed.name),
         (
             Some("203.0.113.9".parse().unwrap()),
-            Some("example.test"),
-            true
+            FlowName::Sniffed {
+                name: "example.test".into(),
+                dialed: None
+            }
         ),
         "the address is dialed with the name the client sent"
     );
@@ -1219,14 +1223,16 @@ async fn widens_a_bare_entry_to_a_port_it_sniffed_a_name_on() {
         .await;
     let engine = rig.mitm.engine().unwrap();
     let mut sniffed = flow_of(InboundKind::Tun, Address::new("203.0.113.7", 8443));
-    sniffed.host = Some("example.test".into());
-    sniffed.sniffed = true;
+    sniffed.name.sniff_unnamed("example.test");
     assert!(engine.match_tcp(&sniffed));
     assert!(
         !engine.match_tcp(&flow("example.test", 8443)),
         "a bare entry covers 8443 only for a sniffed name"
     );
-    sniffed.host = Some("skip.test".into());
+    sniffed.name = FlowName::Sniffed {
+        name: "skip.test".into(),
+        dialed: None,
+    };
     assert!(!engine.match_tcp(&sniffed));
 }
 

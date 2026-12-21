@@ -18,7 +18,7 @@ use concord_common::{
     NullSink, PacketSession, RawSocket, SockOpts, SocketFactory, io_error,
 };
 use concord_common::{FlowKey, ProcessInfo};
-use concord_platform::{InterfaceInfo, Platform, SocketIdentity};
+use concord_platform::{InterfaceInfo, Platform, Protection, SocketIdentity};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 #[derive(Default)]
@@ -27,25 +27,30 @@ pub struct FakePlatform {
     pub pressure: AtomicBool,
     pub default_if: Mutex<Option<InterfaceInfo>>,
     pub protect_delay_ms: AtomicU64,
-    /// Refuses `protect`, as Android does while no VPN is established.
+    /// Defers `protect`, as Android does while no VPN is established.
     pub refuse: AtomicBool,
+    /// Refuses `protect`, as a host whose VPN would take the socket does.
+    pub deny: AtomicBool,
     /// The inode of each socket protected, read during the call.
     pub protected_inodes: Mutex<Vec<Option<u64>>>,
 }
 
 #[async_trait]
 impl Platform for FakePlatform {
-    fn protect(&self, socket: RawSocket) -> bool {
+    fn protect(&self, socket: RawSocket) -> Protection {
         let delay = self.protect_delay_ms.load(Ordering::Relaxed);
         if delay > 0 {
             std::thread::sleep(Duration::from_millis(delay));
         }
+        if self.deny.load(Ordering::SeqCst) {
+            return Protection::Refused;
+        }
         if self.refuse.load(Ordering::SeqCst) {
-            return false;
+            return Protection::Deferred;
         }
         lock(&self.protected_inodes).push(SocketIdentity::Inode.of(socket));
         lock(&self.protected).push(socket);
-        true
+        Protection::Protected
     }
 
     async fn find_owner(&self, _flow: &FlowKey) -> Option<ProcessInfo> {

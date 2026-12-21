@@ -1,45 +1,57 @@
-use std::io;
 use std::sync::Arc;
 
 use concord_config::mitm::modules::{ModuleTexts, Unreadable};
-use concord_config::{ConfigError, LoadOptions, Platform, Profile, RawConfig};
+use concord_config::{ConfigError, LoadOptions, Profile, RawConfig};
 use concord_platform::{HomeDir, ReplaceError};
 
+use sha2::Digest as _;
+
 use super::{ApplyError, Shared, capabilities};
+use crate::compose::{ComposeError, ComposeReport, Document, Made, Stage};
 use crate::error::Failure;
 use crate::ops::{LoadContext, PROFILE_FILE_LIMIT, on_parse_stack};
 
-type Staged = Result<(RawConfig, Option<Vec<u8>>), ApplyError>;
+type Staged = Result<(RawConfig, Saves), ApplyError>;
+
+/// What of a source an apply saves once it is installed.
+enum Saves {
+    Nothing,
+    /// The text as its caller gave it, which a core that owns its profile keeps.
+    Given(Vec<u8>),
+    /// The text the parsed profile writes.
+    Parsed,
+}
 
 /// A [`ProfileSource`](crate::ProfileSource) once every file its caller names has been read.
 pub(crate) enum Source {
     Working,
-    Started,
-    Merged {
-        path: String,
-        read: io::Result<Vec<u8>>,
-        overlay: String,
+    Replacement {
+        document: Document,
+        text: Vec<u8>,
     },
-    Replacement(Vec<u8>),
+    /// A host's whole profile; one that does not read or load leaves the built-in default.
+    Whole(Result<Document, ConfigError>, Vec<u8>),
+    Started(Document),
+    Composed(Result<Made, ComposeError>),
+    /// The body of the home's saved apply.
+    Saved {
+        profile: Vec<u8>,
+        modules: ModuleTexts,
+    },
 }
 
-/// A profile that replaces the working one must read and parse, or the apply changes nothing.
-fn replacement(bytes: &[u8]) -> Result<RawConfig, Failure> {
-    if bytes.is_empty() {
-        return Err(Failure::Config(concord_config::ConfigError::new(
-            "the profile is empty",
-        )));
-    }
-    concord_config::parse_raw(bytes).map_err(Failure::Config)
-}
+/// What a profile that replaces the working one saves: the text, and each module it read by a
+/// path or why it could not. Under a host the text is the profile as parsed, without the keys a
+/// host owns.
+pub(crate) type ToSave = (Vec<u8>, ModuleTexts);
 
-fn merged(path: String, read: io::Result<Vec<u8>>, overlay: &str) -> Staged {
-    let source_bytes = read.map_err(|source| ApplyError::Open { path, source })?;
-    let merged = concord_config::merge_document(&source_bytes, overlay, None)?;
-    drop(source_bytes);
-    let raw = RawConfig::from_document(merged)?;
-    let text = concord_config::raw_to_yaml(&raw);
-    Ok((raw, Some(text.into_bytes())))
+/// A profile as an apply read it.
+pub(crate) struct Read {
+    pub(crate) profile: Profile,
+    pub(crate) limits: concord_mitm::Limits,
+    pub(crate) save: Option<ToSave>,
+    pub(crate) report: Option<ComposeReport>,
+    pub(crate) digest: Option<String>,
 }
 
 fn working(home: &HomeDir, path: &std::path::Path) -> Staged {
@@ -48,74 +60,169 @@ fn working(home: &HomeDir, path: &std::path::Path) -> Staged {
         path: path.display().to_string(),
         source: err,
     })?;
-    Ok((concord_config::parse_raw(&bytes)?, None))
+    Ok((concord_config::parse_raw(&bytes)?, Saves::Nothing))
 }
 
-/// The profile and the text to save as the working profile once it is installed. A profile that
-/// replaces the working one and does not load is a `Failure`; the built-in default may stand in
-/// for one rejected with an `ApplyError`.
+/// A document a recipe made: one that is not made or does not load is an `ApplyError`, whatever
+/// asked for it, so the built-in default or the config in force stands in for it.
+fn composed(
+    made: Result<Made, ComposeError>,
+    saves: Saves,
+    report: &mut Option<ComposeReport>,
+) -> Staged {
+    let made = made.map_err(ApplyError::Compose)?;
+    *report = Some(made.report);
+    let raw = RawConfig::from_document(made.document).map_err(not_loaded)?;
+    Ok((raw, saves))
+}
+
+fn not_loaded(error: ConfigError) -> ApplyError {
+    ApplyError::Compose(ComposeError::at(Stage::Load)(error))
+}
+
+pub(crate) fn profile_digest(text: &[u8]) -> String {
+    crate::compose::hex(&sha2::Sha256::digest(text))
+}
+
+/// The profile a host's apply saves: as the core parsed it, with no key a host owns.
+pub(crate) fn host_text(raw: &RawConfig) -> Vec<u8> {
+    let mut kept = raw.clone();
+    let general = kept.general_mut();
+    for key in crate::views::HOST_OWNED_KEYS {
+        general.remove(key);
+    }
+    concord_config::raw_to_yaml(&kept).into_bytes()
+}
+
+/// The profile, and what to save once it is installed. A profile that replaces the working one
+/// and does not load is a `Failure`; the built-in default may stand in for one rejected with an
+/// `ApplyError`. `host` saves the text a host's apply keeps.
 pub(crate) async fn read_profile(
     shared: &Shared,
     home: &Arc<HomeDir>,
     source: Source,
-) -> Result<Result<(Profile, Option<Vec<u8>>), ApplyError>, Failure> {
-    let android = shared.android;
+    host: bool,
+) -> Result<Result<Read, ApplyError>, Failure> {
+    let platform = shared.host.platform;
     let home = home.clone();
     on_parse_stack(move || {
         let path = home.join("config.yaml");
+        let mut saved_modules = None;
+        let mut report = None;
+        let parsed = |document| RawConfig::from_document(document).map_err(Failure::Config);
         let (staged, replaces) = match source {
-            Source::Working => (working(&home, &path), false),
-            Source::Merged {
-                path,
-                read,
-                overlay,
-            } => (merged(path, read, &overlay), false),
-            Source::Replacement(bytes) => (Ok((replacement(&bytes)?, Some(bytes))), true),
-            Source::Started => {
-                let read = home.read_bounded(&path, PROFILE_FILE_LIMIT);
-                let bytes = read.map_err(|source| Failure::Open {
-                    path: path.display().to_string(),
-                    source,
-                })?;
-                (Ok((replacement(&bytes)?, None)), true)
+            // Under a host the working profile is saved as an apply of it parsed it.
+            Source::Working => {
+                let saves = if host { Saves::Parsed } else { Saves::Nothing };
+                let staged = working(&home, &path).map(|(raw, _)| (raw, saves));
+                (staged, false)
+            }
+            Source::Whole(Err(err), _) => (Err(ApplyError::from(err)), false),
+            Source::Whole(Ok(Document::Profile(document)), text) => {
+                let raw = RawConfig::from_document(document).map_err(ApplyError::from);
+                (raw.map(|raw| (raw, Saves::Given(text))), false)
+            }
+            Source::Whole(Ok(Document::Composed(made, _)), _) | Source::Composed(made) => {
+                let saves = if host { Saves::Parsed } else { Saves::Nothing };
+                (composed(made, saves, &mut report), false)
+            }
+            Source::Replacement { document, text } => match document {
+                Document::Profile(document) => (Ok((parsed(document)?, Saves::Given(text))), true),
+                Document::Composed(made, _) => {
+                    (composed(made, Saves::Given(text), &mut report), false)
+                }
+            },
+            Source::Started(Document::Profile(document)) => {
+                (Ok((parsed(document)?, Saves::Nothing)), true)
+            }
+            Source::Started(Document::Composed(made, _)) => {
+                (composed(made, Saves::Nothing, &mut report), false)
+            }
+            Source::Saved { profile, modules } => {
+                saved_modules = Some(modules);
+                let raw = concord_config::parse_raw(&profile).map_err(ApplyError::from);
+                (raw.map(|raw| (raw, Saves::Nothing)), false)
             }
         };
-        let (raw, save) = match staged {
+        let (raw, saves) = match staged {
             Ok(staged) => staged,
             Err(err) => return Ok(Err(err)),
         };
+        let text = match saves {
+            Saves::Nothing => None,
+            _ if host => Some(host_text(&raw)),
+            Saves::Given(bytes) => Some(bytes),
+            Saves::Parsed => Some(concord_config::raw_to_yaml(&raw).into_bytes()),
+        };
+        let digest = text.as_deref().filter(|_| host).map(profile_digest);
+        let modules = saved_modules.unwrap_or_else(|| module_texts(&home, &raw.mitm));
+        let save = text.map(|text| (text, modules.clone()));
         let context = LoadContext {
             home: Some(home.clone()),
-            android,
+            platform,
         };
-        match load(raw, &context) {
-            Ok(profile) => Ok(Ok((profile, save))),
-            Err(err) if replaces => Err(Failure::Config(err)),
-            Err(err) => Ok(Err(ApplyError::from(err))),
-        }
+        let profile = match load_profile(raw, &context, modules) {
+            Ok(profile) => profile,
+            Err(err) if replaces => return Err(Failure::Config(err)),
+            Err(err) if report.is_some() => return Ok(Err(not_loaded(err))),
+            Err(err) => return Ok(Err(ApplyError::from(err))),
+        };
+        let limits = match limits_of(&profile) {
+            Ok(limits) => limits,
+            Err(err) if report.is_some() => return Ok(Err(not_loaded(err))),
+            Err(err) => return Err(Failure::InvalidArguments(err.to_string())),
+        };
+        Ok(Ok(Read {
+            profile,
+            limits,
+            save,
+            report,
+            digest,
+        }))
     })
     .await?
 }
 
 /// Loads `raw` as an apply does, with the modules the MITM section names read from the context's
 /// home when it has one.
-pub(crate) fn load(raw: RawConfig, context: &LoadContext) -> Result<Profile, ConfigError> {
+pub(crate) fn load(raw: RawConfig, context: &LoadContext) -> Result<Loaded, ConfigError> {
     let modules = context
         .home
         .as_deref()
         .map(|home| module_texts(home, &raw.mitm))
         .unwrap_or_default();
+    load_with(raw, context, modules)
+}
+
+pub(crate) type Loaded = (Profile, concord_mitm::Limits);
+
+fn load_with(
+    raw: RawConfig,
+    context: &LoadContext,
+    modules: ModuleTexts,
+) -> Result<Loaded, ConfigError> {
+    let profile = load_profile(raw, context, modules)?;
+    let limits = limits_of(&profile)?;
+    Ok((profile, limits))
+}
+
+fn load_profile(
+    raw: RawConfig,
+    context: &LoadContext,
+    modules: ModuleTexts,
+) -> Result<Profile, ConfigError> {
     let options = LoadOptions {
         capabilities: capabilities(),
-        platform: if context.android {
-            Platform::Android
-        } else {
-            Platform::TARGET
-        },
+        platform: context.platform,
         age_secret_key: None,
         modules,
     };
     concord_config::load_raw(raw, &options)
+}
+
+fn limits_of(profile: &Profile) -> Result<concord_mitm::Limits, ConfigError> {
+    concord_mitm::resolve_limits(profile.mitm.limits)
+        .map_err(|err| ConfigError::new(err.to_string()))
 }
 
 pub(crate) async fn save_profile(home: &Arc<HomeDir>, bytes: Vec<u8>) -> Result<(), Failure> {

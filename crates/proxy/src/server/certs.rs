@@ -144,6 +144,15 @@ struct FileSource {
 }
 
 impl FileSource {
+    fn visible_path(text: &str, home: &HomeDir) -> Result<Self, ServerError> {
+        let path = Self::confine(text, home, text)?;
+        let diagnostic_name = path.display().to_string();
+        Ok(Self {
+            path,
+            diagnostic_name,
+        })
+    }
+
     fn for_field(text: &str, home: &HomeDir, field: &'static str) -> Result<Self, ServerError> {
         let path = Self::confine(text, home, field)?;
         let diagnostic_name = field.into();
@@ -174,7 +183,7 @@ fn read_pem(text: &str, home: &HomeDir) -> Result<Vec<u8>, ServerError> {
     if has_certificate_pem(text.as_bytes()) {
         return Ok(text.as_bytes().to_vec());
     }
-    FileSource::for_field(text, home, "client-auth-cert")?.read(home)
+    FileSource::visible_path(text, home)?.read(home)
 }
 
 struct FileWatches<const N: usize>(FileWatch, [FileWatch; N]);

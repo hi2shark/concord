@@ -20,8 +20,9 @@ use hyper_util::rt::TokioIo;
 use tokio_util::sync::CancellationToken;
 
 use super::gunzip::Gunzip;
-use super::{H3Stream, Reply, stamp_date};
+use super::{H3Stream, stamp_date};
 use crate::server::{ServerError, inner};
+use concord_platform::file_server::Reply;
 
 /// `http.Transport.TLSHandshakeTimeout` as mihomo sets it.
 const TLS_HANDSHAKE: Duration = Duration::from_secs(10);
@@ -95,18 +96,14 @@ impl Reverse {
         cx: &Arc<InboundCx>,
     ) {
         if request.method() == Method::CONNECT {
-            Reply::new(StatusCode::BAD_GATEWAY)
-                .send(&mut stream, false)
-                .await;
+            super::send(Reply::new(StatusCode::BAD_GATEWAY), &mut stream, false).await;
             return;
         }
         let (mut send, recv) = stream.split();
         let body = request_body(request, recv);
         if self.exchange(request, body, cx, &mut send).await.is_err() {
             let head = request.method() == Method::HEAD;
-            Reply::new(StatusCode::BAD_GATEWAY)
-                .send(&mut send, head)
-                .await;
+            super::send(Reply::new(StatusCode::BAD_GATEWAY), &mut send, head).await;
         }
     }
 

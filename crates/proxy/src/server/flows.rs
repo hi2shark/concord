@@ -401,7 +401,7 @@ mod tests {
 
     /// A smux client on one connection `dial` opens, without padding.
     fn smux_client(dial: MuxDialFn) -> Arc<SingMuxClient> {
-        SingMuxClient::new(
+        SingMuxClient::with_windows(
             SingMuxOptions {
                 protocol: MuxProtocol::Smux,
                 padding: false,
@@ -410,6 +410,7 @@ mod tests {
             },
             dial,
             crate::testing::test_tasks(),
+            None,
         )
     }
 

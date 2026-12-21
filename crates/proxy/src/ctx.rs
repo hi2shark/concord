@@ -3,7 +3,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
 use concord_common::budget::{DEFAULT_RESOURCE_LIMIT, read_to_vec_bounded};
-use concord_common::{DialEnv, HostResolver, Tasks};
+use concord_common::{DialEnv, H2WindowLimit, HostResolver, QuicWindowLimit, Tasks};
 use concord_net::LoopbackGuard;
 use concord_platform::HomeDir;
 use concord_tls::{TlsError, TrustStore};
@@ -42,6 +42,14 @@ pub struct BuildCtx {
     /// Every task a built node or its sessions start; the engine stops them on shutdown.
     pub tasks: Tasks,
     pub underlay: Underlay,
+    /// On the QUIC connections a node dials.
+    pub quic_windows: Option<QuicWindowLimit>,
+    /// On the HTTP/2 sessions a naive node dials.
+    pub naive_h2_windows: Option<H2WindowLimit>,
+    /// On the HTTP/2 connections of a node's transport or multiplexer.
+    pub h2_windows: Option<H2WindowLimit>,
+    /// Of the userspace stacks that outbounds such as WireGuard dial through.
+    pub tcp_buffers: Option<crate::stack::TcpBufferCeilings>,
 }
 
 impl BuildCtx {
@@ -53,6 +61,10 @@ impl BuildCtx {
             home: None,
             tasks,
             underlay: Underlay::default(),
+            quic_windows: None,
+            naive_h2_windows: None,
+            h2_windows: None,
+            tcp_buffers: None,
         }
     }
 
@@ -77,10 +89,9 @@ impl BuildCtx {
         self
     }
 
-    /// The error names `field`: the value may be a key written where a path was meant.
     pub(crate) fn read_file(&self, field: &str, path: &str) -> Result<Vec<u8>, BuildError> {
         read_profile_file(self.home.as_deref(), path)
-            .map_err(|err| BuildError::invalid(format!("{field}: {err}")))
+            .map_err(|err| BuildError::invalid(format!("{field} {path}: {err}")))
     }
 }
 
@@ -90,7 +101,7 @@ fn read_profile_file(home: Option<&HomeDir>, path: &str) -> io::Result<Vec<u8>> 
             let resolved = home.confine_profile_file(path).map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "path is not subpath of home directory",
+                    format!("path is not subpath of home directory: {path}"),
                 )
             })?;
             home.read_bounded(&resolved, DEFAULT_RESOURCE_LIMIT)

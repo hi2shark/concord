@@ -23,7 +23,7 @@ pub use engine::{
 };
 pub use readiness::{SocketOwner, SocketReady};
 pub use stream::{NetReadHalf, NetStream, NetWriteHalf};
-pub use tcp::{Egress, PAYLOAD_SLICES, TcpConfig};
+pub use tcp::{Egress, PAYLOAD_SLICES, TcpBufferCeilings, TcpConfig};
 
 #[cfg(test)]
 mod tests;

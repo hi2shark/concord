@@ -22,7 +22,7 @@ use crate::engine::{MitmEngine, Shared};
 use crate::leave::{HostPin, Section};
 use crate::limits::{JQ_MEMORY, JqGate, Limits, Pressure, ScriptPool};
 use crate::module_view::{ModuleView, view_module};
-use crate::rules::PreparedResources;
+use crate::rules::{Pins, PreparedResources};
 use crate::script::{EVENT_ENGINE_STARTED, EVENT_PROFILE_RELOADED, ScriptHost, ScriptRuntime};
 use crate::task::{ScriptOutput, ScriptRunError};
 
@@ -35,6 +35,7 @@ pub enum PrepareTarget {
         limits: Limits,
         trust: Arc<TrustStore>,
         inline_files: HashMap<String, Vec<u8>>,
+        pins: Arc<Pins>,
     },
 }
 
@@ -44,6 +45,7 @@ impl PrepareTarget {
         limits: Limits,
         trust: Arc<TrustStore>,
         inline_files: HashMap<String, Vec<u8>>,
+        pins: Arc<Pins>,
     ) -> Self {
         if def.enable {
             PrepareTarget::Enable {
@@ -51,6 +53,7 @@ impl PrepareTarget {
                 limits,
                 trust,
                 inline_files,
+                pins,
             }
         } else {
             PrepareTarget::Disable
@@ -171,16 +174,17 @@ fn lock(mutex: &Mutex<State>) -> MutexGuard<'_, State> {
     concord_common::sync::lock(mutex)
 }
 
+/// The inline files of the modules come paired with the resources an apply pinned for them.
 fn prepare_blocking(
     def: MitmDef,
     limits: Limits,
     trust: Arc<TrustStore>,
-    inline_files: HashMap<String, Vec<u8>>,
+    (inline_files, pins): (HashMap<String, Vec<u8>>, &Pins),
     previous: Option<(Arc<Applied>, Arc<TrustStore>)>,
     env: &ParseEnv,
     authority: &Authority,
 ) -> PreparedMitm {
-    let prepared = PreparedResources::read(&def, &env.resources, &inline_files);
+    let prepared = PreparedResources::read(&def, &env.resources, &inline_files, pins);
     if let Some((applied, prev_trust)) = previous
         && Arc::ptr_eq(&prev_trust, &trust)
         && applied.compiles_from(&def, env, &prepared)
@@ -317,6 +321,19 @@ impl Mitm {
         }
     }
 
+    /// Reads, once, every file in the resources directory `def` names, those in `inline` left
+    /// out, for an apply to keep as [`Pins`].
+    pub fn read_pins(
+        &self,
+        def: &MitmDef,
+        inline: &HashMap<String, Vec<u8>>,
+    ) -> Vec<(
+        crate::PinKey,
+        Result<crate::PinRead, concord_config::mitm::LineError>,
+    )> {
+        Pins::read(def, &self.parse_env().resources, inline)
+    }
+
     pub fn certificate(&self) -> Result<Option<CertificateInfo>, CaError> {
         match self.shared.authority.current() {
             Ok(ca) => Ok(Some(ca.info())),
@@ -366,6 +383,7 @@ impl Mitm {
             limits,
             trust,
             inline_files,
+            pins,
         } = target
         else {
             return Ok(PreparedMitm::disable());
@@ -376,7 +394,15 @@ impl Mitm {
         let authority = Arc::clone(&self.shared.authority);
         tasks
             .spawn_blocking(move || {
-                prepare_blocking(def, limits, trust, inline_files, previous, &env, &authority)
+                prepare_blocking(
+                    def,
+                    limits,
+                    trust,
+                    (inline_files, &pins),
+                    previous,
+                    &env,
+                    &authority,
+                )
             })
             .await
             .map_err(|err| PrepareError::Aborted(err.to_string()))

@@ -145,7 +145,7 @@ async fn assert_only_the_intact_are_answered(
 
 #[tokio::test]
 async fn a_tunnel_stack_drops_a_segment_with_a_bad_checksum() {
-    let wired = Stack::start(&config(), &crate::testing::test_tasks());
+    let wired = Stack::start_within(&config(), None, &crate::testing::test_tasks());
     let _accepted = wired.stack.listen_tcp(PORT);
     let (mut entry, mut recv) = (Entry::Channel(wired.send), wired.recv);
     for (peer, own) in peers() {
@@ -254,14 +254,14 @@ async fn assert_reassembled_data_is_checked(
 
 #[tokio::test]
 async fn a_reassembled_segment_is_checked_against_its_checksum() {
-    let wired = Stack::start(&config(), &crate::testing::test_tasks());
+    let wired = Stack::start_within(&config(), None, &crate::testing::test_tasks());
     let mut accepted = wired.stack.listen_tcp(PORT);
     let (mut entry, mut recv) = (Entry::Channel(wired.send), wired.recv);
     for family in peers() {
         assert_reassembled_data_is_checked(&mut entry, &mut recv, &mut accepted, family).await;
     }
 
-    let wired = Stack::start(&config(), &crate::testing::test_tasks());
+    let wired = Stack::start_within(&config(), None, &crate::testing::test_tasks());
     let _accepted = wired.stack.listen_tcp(PORT);
     let (mut entry, mut recv) = (Entry::Channel(wired.send), wired.recv);
     let payload = [7u8; 96];

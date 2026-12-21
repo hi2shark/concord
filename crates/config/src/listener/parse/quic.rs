@@ -41,11 +41,12 @@ pub(super) fn tuic_server(
     mux: MuxServer,
 ) -> Result<TuicServer> {
     let users = f.string_map("users")?;
-    if users
-        .keys()
-        .any(|uuid| uuid::Uuid::parse_str(uuid).is_err())
-    {
-        return Err(ConfigError::new("invalid tuic user uuid"));
+    for uuid in users.keys() {
+        if let Err(err) = uuid::Uuid::parse_str(uuid) {
+            return Err(ConfigError::new(format!(
+                "invalid tuic user uuid {uuid:?}: {err}"
+            )));
+        }
     }
     Ok(TuicServer {
         tokens: f.strings("token")?,

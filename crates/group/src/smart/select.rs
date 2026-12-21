@@ -10,12 +10,7 @@ use super::{CandidateView, Settings, Stamp};
 #[cfg(test)]
 std::thread_local! {
     static ROW_ALLOCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static SUMMARIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-pub(super) fn take_summaries() -> usize {
-    SUMMARIES.with(|count| count.replace(0))
+    pub(super) static SUMMARIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

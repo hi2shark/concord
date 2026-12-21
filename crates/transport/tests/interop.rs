@@ -416,7 +416,7 @@ async fn grpc_follows_the_gun_server_contract_and_shares_a_connection() {
             Ok(Box::new(client) as BoxStream)
         })
     });
-    let client = GunClient::new(
+    let client = GunClient::with_windows(
         GrpcOptions {
             service_name: "ray".into(),
             authority: "node.example.com:443".into(),
@@ -424,6 +424,7 @@ async fn grpc_follows_the_gun_server_contract_and_shares_a_connection() {
         },
         dial,
         concord_common::Tasks::current(Default::default(), Default::default()),
+        None,
     );
     let stack = TransportStack::new(
         vec![Layer::Grpc(client)],
@@ -482,13 +483,14 @@ async fn grpc_survives_a_malformed_server_message() {
             Ok(Box::new(client) as BoxStream)
         })
     });
-    let client = GunClient::new(
+    let client = GunClient::with_windows(
         GrpcOptions {
             authority: "a:1".into(),
             ..GrpcOptions::default()
         },
         dial,
         concord_common::Tasks::current(Default::default(), Default::default()),
+        None,
     );
     let mut conn = client.dial(&Default::default()).await.unwrap();
     let mut buf = [0u8; 8];
@@ -548,7 +550,7 @@ async fn grpc_round_trips_large_single_messages_above_32kib_and_1mib() {
             Ok(Box::new(client) as BoxStream)
         })
     });
-    let client = GunClient::new(
+    let client = GunClient::with_windows(
         GrpcOptions {
             service_name: "ray".into(),
             authority: "node.example.com:443".into(),
@@ -556,6 +558,7 @@ async fn grpc_round_trips_large_single_messages_above_32kib_and_1mib() {
         },
         dial,
         concord_common::Tasks::current(Default::default(), Default::default()),
+        None,
     );
     let mut conn = client.dial(&Default::default()).await.unwrap();
     let medium = pattern(64 * 1024);
@@ -752,11 +755,12 @@ fn xhttp_opts(mode: &str) -> XhttpOptions {
 
 async fn xhttp_roundtrip(mode: &str) -> Arc<XhttpServer> {
     let server = Arc::new(XhttpServer::default());
-    let client = XhttpClient::new(
+    let client = XhttpClient::with_windows(
         xhttp_opts(mode),
         xhttp_dial(server.clone()),
         None,
         concord_common::Tasks::current(Default::default(), Default::default()),
+        None,
     )
     .unwrap();
     let stack = TransportStack::new(
@@ -799,11 +803,12 @@ async fn xhttp_packet_up_shutdown_flushes_without_waiting_for_interval() {
     let server = Arc::new(XhttpServer::default());
     let mut opts = xhttp_opts("packet-up");
     opts.sc_min_posts_interval_ms = "5000".into();
-    let client = XhttpClient::new(
+    let client = XhttpClient::with_windows(
         opts,
         xhttp_dial(server.clone()),
         None,
         concord_common::Tasks::current(Default::default(), Default::default()),
+        None,
     )
     .unwrap();
     let mut conn = client.dial(&Default::default()).await.unwrap();
@@ -840,11 +845,12 @@ async fn xhttp_stream_one_uses_a_single_request() {
     let server = Arc::new(XhttpServer::default());
     let mut opts = xhttp_opts("stream-one");
     opts.path = "/xh/".into();
-    let client = XhttpClient::new(
+    let client = XhttpClient::with_windows(
         opts,
         xhttp_dial(server.clone()),
         None,
         concord_common::Tasks::current(Default::default(), Default::default()),
+        None,
     )
     .unwrap();
     let mut conn = client.dial(&Default::default()).await.unwrap();
@@ -867,22 +873,24 @@ async fn xhttp_stream_one_uses_a_single_request() {
 async fn xhttp_rejects_unknown_modes_and_bad_ranges() {
     let server = Arc::new(XhttpServer::default());
     assert!(
-        XhttpClient::new(
+        XhttpClient::with_windows(
             xhttp_opts("mekya"),
             xhttp_dial(server.clone()),
             None,
-            concord_common::Tasks::current(Default::default(), Default::default())
+            concord_common::Tasks::current(Default::default(), Default::default()),
+            None
         )
         .is_err()
     );
     let mut opts = xhttp_opts("packet-up");
     opts.sc_max_each_post_bytes = "0".into();
     assert!(
-        XhttpClient::new(
+        XhttpClient::with_windows(
             opts,
             xhttp_dial(server),
             None,
-            concord_common::Tasks::current(Default::default(), Default::default())
+            concord_common::Tasks::current(Default::default(), Default::default()),
+            None
         )
         .is_err()
     );
@@ -893,11 +901,12 @@ async fn xhttp_server_errors_reach_the_reader() {
     let server = Arc::new(XhttpServer::default());
     let mut opts = xhttp_opts("packet-up");
     opts.path = "/other".into();
-    let client = XhttpClient::new(
+    let client = XhttpClient::with_windows(
         opts,
         xhttp_dial(server),
         None,
         concord_common::Tasks::current(Default::default(), Default::default()),
+        None,
     )
     .unwrap();
     let mut conn = client.dial(&Default::default()).await.unwrap();

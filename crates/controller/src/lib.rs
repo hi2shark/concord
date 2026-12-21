@@ -8,7 +8,9 @@ mod patch;
 mod routes;
 mod shapes;
 mod stream;
-#[cfg(feature = "external-ui")]
+#[cfg(test)]
+#[path = "lib_tests.rs"]
+mod tests;
 mod ui;
 
 use std::convert::Infallible;
@@ -16,13 +18,13 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use concord_api::{Control, ControllerCors, ControllerSettings};
+use concord_api::{Control, ControllerSettings};
 use concord_common::{Guarded, Tasks};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -51,8 +53,9 @@ pub async fn serve(control: Arc<Control>, stop: CancellationToken) {
                     let ended = stop.child_token();
                     let _ended_on_drop = ended.clone().drop_guard();
                     let sessions = Tasks::current(tracker.clone(), ended.clone());
+                    let bound = (Arc::new(current), settings.clone());
                     let moved = tokio::select! {
-                        never = run(control.clone(), listener, &current, sessions) => match never {},
+                        never = run(control.clone(), listener, bound, sessions) => match never {},
                         changed = settings.changed() => changed.is_ok(),
                         () = stop.cancelled() => false,
                     };
@@ -85,11 +88,14 @@ fn listen_address(address: &str) -> String {
     }
 }
 
-/// Accepts until it is dropped; the sessions run on `sessions`.
+/// Accepts until it is dropped; the sessions run on `sessions`. Each request is let in by the
+/// settings in force when it arrives: none once they no longer name this listener, and
+/// otherwise by their secret and origins, so a commit that replaces them has revoked the old
+/// ones before it is announced.
 async fn run(
     control: Arc<Control>,
     listener: TcpListener,
-    settings: &ControllerSettings,
+    (settings, in_force): (Arc<ControllerSettings>, watch::Receiver<ControllerSettings>),
     sessions: Tasks,
 ) -> Infallible {
     let local = listener.local_addr().ok();
@@ -102,13 +108,13 @@ async fn run(
         }
     }
     let routes = Arc::new(Routes {
+        ui: settings
+            .external_ui
+            .clone()
+            .map(|dir| ui::Ui::new(dir, sessions.clone())),
         control,
         sessions: sessions.clone(),
     });
-    let secret: Arc<str> = Arc::from(settings.secret.as_str());
-    let cors = Arc::new(settings.cors.clone());
-    #[cfg(feature = "external-ui")]
-    let ui_dir = settings.external_ui.clone();
     let mut backoff = Duration::ZERO;
     let slots = Arc::new(Semaphore::new(MAX_SESSIONS));
     loop {
@@ -126,26 +132,14 @@ async fn run(
             }
         };
         backoff = Duration::ZERO;
-        let (routes, secret, cors) = (routes.clone(), secret.clone(), cors.clone());
-        #[cfg(feature = "external-ui")]
-        let ui_dir = ui_dir.clone();
+        let (routes, in_force, bound) = (routes.clone(), in_force.clone(), settings.clone());
         sessions.spawn(async move {
             let socket = Guarded::new(socket, Arc::new(slot));
             let service = service_fn(move |request| {
-                let (routes, secret, cors) = (routes.clone(), secret.clone(), cors.clone());
-                #[cfg(feature = "external-ui")]
-                let ui_dir = ui_dir.clone();
-                #[cfg(feature = "external-ui")]
-                {
-                    async move {
-                        Ok::<_, Infallible>(answer(&routes, &secret, &cors, request, &ui_dir).await)
-                    }
-                }
-                #[cfg(not(feature = "external-ui"))]
-                {
-                    async move {
-                        Ok::<_, Infallible>(answer(&routes, &secret, &cors, request).await)
-                    }
+                let (routes, in_force, bound) = (routes.clone(), in_force.clone(), bound.clone());
+                async move {
+                    let in_force = (&*bound, &in_force);
+                    Ok::<_, Infallible>(answer(&routes, in_force, request).await)
                 }
             });
             let connection = http1::Builder::new()
@@ -167,31 +161,31 @@ fn connection_error(err: &io::Error) -> bool {
     )
 }
 
+/// `bound` is what the listener was opened for.
 async fn answer(
     routes: &Routes,
-    secret: &str,
-    cors: &ControllerCors,
+    (bound, in_force): (&ControllerSettings, &watch::Receiver<ControllerSettings>),
     request: ::http::Request<hyper::body::Incoming>,
-    #[cfg(feature = "external-ui")] ui_dir: &std::path::Path,
 ) -> ::http::Response<http::Body> {
     let method = request.method().clone();
     let headers = request.headers().clone();
+    let (secret, cors) = {
+        let settings = in_force.borrow();
+        if settings.address != bound.address || settings.external_ui != bound.external_ui {
+            return http::retired();
+        }
+        (settings.secret.clone(), settings.cors.clone())
+    };
+    let (secret, cors) = (secret.as_str(), &cors);
     if http::is_preflight(&method, &headers) {
         return http::preflight(&headers, cors);
     }
-    #[cfg(feature = "external-ui")]
-    let mut response = if !ui_dir.as_os_str().is_empty() && ui::matches(request.uri().path()) {
-        ui::serve(ui_dir, &routes.sessions, &request).await
-    } else if http::authorized(secret, &headers, request.uri()) {
-        routes.handle(request).await
-    } else {
-        http::unauthorized()
-    };
-    #[cfg(not(feature = "external-ui"))]
-    let mut response = if http::authorized(secret, &headers, request.uri()) {
-        routes.handle(request).await
-    } else {
-        http::unauthorized()
+    let mut response = match &routes.ui {
+        Some(ui) if ui::is_file_request(&method, request.uri()) => {
+            ui.answer(request.uri().clone(), headers.clone()).await
+        }
+        _ if http::authorized(secret, &headers, request.uri()) => routes.handle(request).await,
+        _ => http::unauthorized(),
     };
     http::cors(&headers, &method, cors, &mut response);
     response

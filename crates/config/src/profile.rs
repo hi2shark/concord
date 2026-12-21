@@ -133,10 +133,6 @@ impl Profile {
     pub fn warnings(&self) -> Vec<Warning> {
         self.report.read(self.platform)
     }
-
-    pub fn is_quarantined(&self, name: &str) -> bool {
-        self.quarantined_names.contains(name)
-    }
 }
 
 pub fn load(bytes: &[u8], options: &LoadOptions) -> Result<Profile> {
@@ -155,15 +151,24 @@ struct Names {
     reserved: HashSet<String>,
 }
 
+/// The outbounds a profile names without defining them: the built-in ones, and TAILSCALE while
+/// the profile joins the tailnet.
+pub(crate) fn undefined_outbounds(tailnet: bool) -> HashSet<String> {
+    let mut known: HashSet<String> = builtin::names()
+        .filter(|name| *name != "GLOBAL")
+        .map(str::to_string)
+        .collect();
+    if tailnet {
+        known.insert(concord_common::mesh::TAILSCALE.to_string());
+    }
+    known
+}
+
 impl Names {
     fn initial(mesh: &MeshConfig) -> Names {
-        let mut known: HashSet<String> = builtin::names()
-            .filter(|name| *name != "GLOBAL")
-            .map(str::to_string)
-            .collect();
+        let known = undefined_outbounds(mesh.tailscale.is_some());
         let mut reserved = HashSet::new();
         if mesh.tailscale.is_some() {
-            known.insert(concord_common::mesh::TAILSCALE.to_string());
             reserved.insert(concord_common::mesh::TAILSCALE.to_string());
         }
         Names {
@@ -757,7 +762,9 @@ rules:
         let profile = load_text(text).unwrap();
         assert_eq!(profile.proxies.len(), 1);
         assert_eq!(profile.quarantined.len(), 2);
-        assert!(profile.is_quarantined("ts") && profile.is_quarantined("kcp"));
+        assert!(
+            profile.quarantined_names.contains("ts") && profile.quarantined_names.contains("kcp")
+        );
         assert_eq!(profile.groups[0].proxies, ["a"]);
         assert_eq!(profile.refused_groups, ["only"]);
         assert_eq!(profile.rules.get(0), Some("MATCH,ts"));
@@ -821,11 +828,11 @@ rules:
             ),
             (
                 "dns: {default-nameserver: [1.1.1.1, dns.google]}\n",
-                "dns.default-nameserver[1]: default nameserver should be pure IP",
+                "dns.default-nameserver[1]: default nameserver should be pure IP: dns.google",
             ),
             (
                 "dns: {default-nameserver: ['https://dns.google/secret-token']}\n",
-                "dns.default-nameserver[0]: default nameserver should be pure IP",
+                "dns.default-nameserver[0]: default nameserver should be pure IP: https://dns.google/secret-token",
             ),
             ("dns: {fake-ip-range: x}\n", "dns.fake-ip-range: "),
             (
@@ -873,7 +880,8 @@ rules:
             assert_eq!(only.dns.default_nameserver[0].scheme, refused, "{scheme}");
 
             let named = dns(&format!("'{scheme}://192.0.2.1', 'udp://ns.example'")).unwrap_err();
-            let expected = "dns.default-nameserver[1]: default nameserver should be pure IP";
+            let expected =
+                "dns.default-nameserver[1]: default nameserver should be pure IP: udp://ns.example";
             assert!(named.message().contains(expected), "{named}");
         }
     }
@@ -1210,7 +1218,7 @@ proxy-groups:
     }
 
     #[test]
-    fn what_a_dns_entry_is_reported_by_leaves_out_its_credentials() {
+    fn a_dns_entry_keeps_its_parts_and_reports_parse_errors() {
         let text = "dns:\n  enable: true\n  nameserver:\n\
                     \x20   - ts://user:hunter2@node/hunter2\n\
                     \x20   - dhcp://user:hunter2?x@en0\n\
@@ -1221,7 +1229,10 @@ proxy-groups:
         let paths: Vec<&str> = reported.iter().map(|w| w.path()).collect();
         assert_eq!(paths, ["dns.nameserver[0]", "dns.nameserver"]);
         let warned = format!("{reported:?}");
-        assert!(!warned.contains("hunter2"), "{warned}");
+        assert!(
+            warned.contains("ts://user:hunter2@node/hunter2"),
+            "{warned}"
+        );
         let https = profile.dns.nameserver.last().unwrap();
         assert_eq!(
             (https.host.as_str(), https.path.as_str()),
@@ -1242,11 +1253,12 @@ proxy-groups:
                 refused.contains("NameServer[0]") && refused.ends_with(reason),
                 "{refused}"
             );
-            assert!(!refused.contains("hunter2"), "{refused}");
         }
         let named = error("dns:\n  default-nameserver: ['udp://hunter2#x@1.1.1.1']\n");
-        assert!(named.contains("default-nameserver[0]"), "{named}");
-        assert!(!named.contains("hunter2"), "{named}");
+        assert!(
+            named.contains("default-nameserver[0]: default nameserver should be pure IP: udp://hunter2#x@1.1.1.1"),
+            "{named}"
+        );
     }
 
     #[test]

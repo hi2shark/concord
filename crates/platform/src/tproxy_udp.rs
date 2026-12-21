@@ -4,7 +4,7 @@ use std::net::{SocketAddr, UdpSocket as StdUdpSocket};
 use socket2::Socket;
 use tokio::net::UdpSocket;
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(linux_host, target_os = "android"))]
 mod linux {
     use std::io;
     use std::mem::{size_of, zeroed};
@@ -223,12 +223,12 @@ mod linux {
 }
 
 /// Lets a `TPROXY` UDP socket receive for foreign addresses and see each original destination.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(linux_host, target_os = "android"))]
 pub fn prepare_tproxy_udp(socket: &Socket, is_v6: bool) -> io::Result<()> {
     linux::prepare(socket, is_v6)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(not(any(linux_host, target_os = "android")))]
 pub fn prepare_tproxy_udp(_socket: &Socket, _is_v6: bool) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
@@ -243,22 +243,22 @@ pub struct TproxyDatagram {
 }
 
 /// One datagram with its original destination; `InvalidData` when it has none.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(linux_host, target_os = "android"))]
 pub fn recv_original_dst(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<TproxyDatagram> {
     linux::recv(socket, buf)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(not(any(linux_host, target_os = "android")))]
 pub fn recv_original_dst(_socket: &UdpSocket, _buf: &mut [u8]) -> io::Result<TproxyDatagram> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(linux_host, target_os = "android"))]
 pub fn bind_foreign_udp(from: SocketAddr, to: SocketAddr) -> io::Result<StdUdpSocket> {
     linux::bind_foreign(from, to)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(not(any(linux_host, target_os = "android")))]
 pub fn bind_foreign_udp(_from: SocketAddr, _to: SocketAddr) -> io::Result<StdUdpSocket> {
     Err(io::ErrorKind::Unsupported.into())
 }

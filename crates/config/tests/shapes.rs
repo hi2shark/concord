@@ -2,9 +2,7 @@
 //! which refuse it at neither point.
 
 use concord_config::raw::RawConfig;
-use concord_config::{
-    Capabilities, ConfigError, LoadOptions, Platform, load_raw, merge_document, parse_raw_str,
-};
+use concord_config::{Capabilities, ConfigError, LoadOptions, Platform, load_raw, parse_raw_str};
 use serde_json::{Value, json};
 
 fn read(text: &str) -> Option<ConfigError> {
@@ -204,7 +202,7 @@ fn the_fallback_filter_is_judged_only_beside_a_fallback_that_is_asked() {
             "dns.fallback-filter.ipcidr",
         ),
         (
-            "dns: {nameserver: ['ts://n'], append-system: true, fallback: [8.8.8.8], fallback-filter: {geoip: []}}",
+            "dns: {nameserver: ['ts://n', 'system://'], fallback: [8.8.8.8], fallback-filter: {geoip: []}}",
             "dns.fallback-filter.geoip",
         ),
     ]);
@@ -296,7 +294,7 @@ fn values_the_load_does_not_refuse_still_read_and_load() {
         "sniffer: {sniff: {TLS: [], HTTP: {override-destination: []}}}",
         "tun: {auto-redirect: [], stack: [], inet6-address: {}, loopback-address: 5}",
         "tun: {auto-redirect-input-mark: x, route-address-set: {}}",
-        "iptables: []\nexternal-ui-name: []\ngeodata-mode: []",
+        "iptables: []\nexternal-ui: []\ngeodata-mode: []",
         "dns: {some-future-key: []}\nsome-future-section: []",
     ]);
 }
@@ -615,15 +613,4 @@ fn a_str_or_merge_tag_leaves_a_bad_value_refused_on_read() {
             "dns.prefer-h3",
         ),
     ]);
-}
-
-#[test]
-fn an_overlay_is_judged_by_its_own_tags() {
-    let read = |overlay: &str| {
-        let document = merge_document(b"proxies: []", overlay, None).unwrap();
-        RawConfig::from_document(document).err()
-    };
-    assert_eq!(read("dns: {prefer-h3: !!binary eWVz}"), None);
-    let err = read("dns: {prefer-h3: []}").expect("an untagged overlay");
-    assert!(err.to_string().contains("dns.prefer-h3"), "{err}");
 }

@@ -18,11 +18,13 @@ use concord_tun::{
     TunDeps, TunOptions, TunRunner,
 };
 use concord_tunnel::Tunnel;
+
+use crate::ResourceProfile;
 use tokio::sync::watch;
 
 pub(crate) mod redirect;
 
-use crate::engine::{Engine, TunPatch, UpdateRequest};
+use crate::engine::{Engine, GeneralPatch, TunPatch};
 use crate::error::Failure;
 
 const DEFAULT_MTU: u32 = 9000;
@@ -158,8 +160,14 @@ pub(crate) fn host_has_ipv6(addrs: &[IpAddr]) -> bool {
         .any(|ip| ip.is_ipv6() && !(cfg!(windows) && ip.is_loopback()))
 }
 
-pub(crate) fn options_of(config: &TunConfig, inet4: Option<Prefix>, ipv6: bool) -> TunOptions {
+pub(crate) fn options_of(
+    config: &TunConfig,
+    inet4: Option<Prefix>,
+    ipv6: bool,
+    resources: &ResourceProfile,
+) -> TunOptions {
     TunOptions {
+        limits: resources.stack_limits(),
         device: Some(config.device.clone()).filter(|device| !device.is_empty()),
         mtu: if config.mtu == 0 {
             DEFAULT_MTU
@@ -177,6 +185,8 @@ pub(crate) fn options_of(config: &TunConfig, inet4: Option<Prefix>, ipv6: bool) 
         route_exclude_address: prefixes(&config.route_exclude_address),
         include_interface: config.include_interface.clone(),
         exclude_interface: config.exclude_interface.clone(),
+        include_mac_address: config.include_mac_address.clone(),
+        exclude_mac_address: config.exclude_mac_address.clone(),
         include_uid: ids(&config.include_uid),
         exclude_uid: ids(&config.exclude_uid),
         exclude_src_port: ids(&config.exclude_src_port),
@@ -195,8 +205,10 @@ pub(crate) fn options_of(config: &TunConfig, inet4: Option<Prefix>, ipv6: bool) 
 #[cfg(unix)]
 pub(crate) fn vpn_options(
     tun: &InheritedTun,
+    resources: &ResourceProfile,
 ) -> Result<(TunOptions, Congestion), InheritedTunError> {
     let mut options = TunOptions {
+        limits: resources.stack_limits(),
         device: Some(concord_common::PRODUCT_NAME.to_owned()),
         mtu: tun.mtu.filter(|mtu| *mtu != 0).unwrap_or(DEFAULT_MTU),
         auto_route: false,
@@ -325,9 +337,10 @@ pub struct InheritedTun {
 }
 
 impl Engine {
-    /// Android hands the core a descriptor; elsewhere the core opens a device by name.
+    /// A host that owns the TUN hands the core a descriptor; otherwise the core opens a device
+    /// by name.
     pub fn named_tun_supported(&self) -> bool {
-        !self.is_android()
+        self.host().tun == crate::TunOwner::Core
     }
 
     /// Turns TUN on with this device. The commit turns it off again if the device did not come
@@ -342,15 +355,15 @@ impl Engine {
         let on_committed: crate::OnCommitted = Box::new(move |_| {
             let _ = fault_tx.send(engine.tun_fault());
         });
-        let request = UpdateRequest {
+        let request = GeneralPatch {
             tun: Some(TunPatch {
                 enable: true,
                 device,
                 auto_route: None,
             }),
-            ..UpdateRequest::default()
+            ..GeneralPatch::default()
         };
-        self.update_with(ticket, Origin::Host, request, Some(on_committed))
+        self.update_with(ticket, Origin::Host, request.into(), Some(on_committed))
             .await?;
         match fault_rx.await {
             Ok(Some(fault)) => Err(TunStartError::Unavailable(fault.message)),
@@ -360,14 +373,17 @@ impl Engine {
 
     /// Turns off the TUN device the core opened by name.
     pub async fn disable_tun(self: &Arc<Self>) -> Result<(), Failure> {
-        self.update(UpdateRequest {
-            tun: Some(TunPatch {
-                enable: false,
-                device: None,
-                auto_route: None,
-            }),
-            ..UpdateRequest::default()
-        })
+        self.update(
+            GeneralPatch {
+                tun: Some(TunPatch {
+                    enable: false,
+                    device: None,
+                    auto_route: None,
+                }),
+                ..GeneralPatch::default()
+            }
+            .into(),
+        )
         .await
     }
 }
@@ -401,10 +417,14 @@ mod tests {
     fn the_v6_address_follows_the_ipv6_switch() {
         let config = TunConfig::default();
         assert_eq!(
-            options_of(&config, None, true).inet6_address,
+            options_of(&config, None, true, &ResourceProfile::default()).inet6_address,
             Prefix::parse(DEFAULT_INET6).into_iter().collect::<Vec<_>>()
         );
-        assert!(options_of(&config, None, false).inet6_address.is_empty());
+        assert!(
+            options_of(&config, None, false, &ResourceProfile::default())
+                .inet6_address
+                .is_empty()
+        );
     }
 
     #[test]
@@ -420,8 +440,25 @@ mod tests {
     }
 
     #[test]
+    fn mac_filters_reach_the_redirect_options() {
+        let config = TunConfig {
+            include_mac_address: vec![[1; 6]],
+            exclude_mac_address: vec![[2; 6]],
+            ..TunConfig::default()
+        };
+        let options = options_of(&config, None, true, &ResourceProfile::default());
+        assert_eq!(options.include_mac_address, config.include_mac_address);
+        assert_eq!(options.exclude_mac_address, config.exclude_mac_address);
+    }
+
+    #[test]
     fn an_unset_mtu_and_timeout_keep_the_defaults() {
-        let options = options_of(&TunConfig::default(), None, true);
+        let options = options_of(
+            &TunConfig::default(),
+            None,
+            true,
+            &ResourceProfile::default(),
+        );
         assert_eq!(options.mtu, DEFAULT_MTU);
         assert_eq!(options.udp_timeout, TunOptions::default().udp_timeout);
         assert_eq!(options.device, None);
@@ -436,7 +473,7 @@ mod tests {
             dns: vec!["172.19.0.2".into()],
             congestion_controller: Some("bbr".into()),
         };
-        let (options, _) = vpn_options(&tun).unwrap();
+        let (options, _) = vpn_options(&tun, &ResourceProfile::default()).unwrap();
         assert_eq!(options.mtu, 1480);
         assert_eq!(
             options.inet4_address,
@@ -449,17 +486,51 @@ mod tests {
         assert!(!options.auto_route);
     }
 
+    #[test]
+    fn a_device_gets_the_hosts_stack_limits() {
+        let tcp_buffers = Some(concord_tun::TcpBufferCeilings {
+            receive: std::num::NonZeroU32::new(300_000).unwrap(),
+            send: std::num::NonZeroU32::new(200_000).unwrap(),
+        });
+        let resources = ResourceProfile {
+            tcp_flows: std::num::NonZeroUsize::new(7),
+            udp_flows: std::num::NonZeroUsize::new(5),
+            tcp_buffers,
+            pool_chunks: Some(9),
+            ..ResourceProfile::default()
+        };
+        let limits = concord_tun::StackLimits {
+            tcp_flows: std::num::NonZeroUsize::new(7),
+            udp_flows: std::num::NonZeroUsize::new(5),
+            tcp_buffers,
+            pool_chunks: Some(9),
+        };
+        let opened = options_of(&TunConfig::default(), None, true, &resources);
+        assert_eq!(opened.limits, limits);
+        #[cfg(unix)]
+        {
+            let tun = InheritedTun {
+                mtu: None,
+                address: Vec::new(),
+                dns: Vec::new(),
+                congestion_controller: None,
+            };
+            let (handed, _) = vpn_options(&tun, &resources).unwrap();
+            assert_eq!(handed.limits, limits);
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_bad_vpn_request_is_refused() {
         let bad = |address: &str, dns: &str| {
-            vpn_options(&InheritedTun {
+            let tun = InheritedTun {
                 mtu: None,
                 address: vec![address.into()],
                 dns: vec![dns.into()],
                 congestion_controller: None,
-            })
-            .is_err()
+            };
+            vpn_options(&tun, &ResourceProfile::default()).is_err()
         };
         assert!(bad("nonsense", ""));
         assert!(bad("172.19.0.1/30", "nonsense"));
@@ -476,7 +547,13 @@ mod tests {
                 dns: Vec::new(),
                 congestion_controller: None,
             };
-            assert_eq!(vpn_options(&tun).unwrap().0.mtu, DEFAULT_MTU);
+            assert_eq!(
+                vpn_options(&tun, &ResourceProfile::default())
+                    .unwrap()
+                    .0
+                    .mtu,
+                DEFAULT_MTU
+            );
         }
     }
 

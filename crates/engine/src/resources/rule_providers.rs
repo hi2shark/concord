@@ -12,9 +12,10 @@ use concord_common::{
     CoreEvent, EventSink, Fetch, Refresh, ResourceKind, ResourcePhase, ResourceUpdate,
 };
 use concord_config::provider::{HttpSource, RuleBehavior, RuleFormat, RuleProviderDef, RuleSource};
-use concord_download::{FetchRequest, Fetcher};
+use concord_download::{FetchRequest, Fetcher, download_spilled};
 use concord_group::{
-    CacheGate, CacheGuard, Claim, Payload, commit_cache, is_stale, warn_unusable_cache,
+    CacheGate, CacheGuard, Claim, Payload, Response, Revalidation, commit_cache, confine_source,
+    is_stale, warn_unusable_cache,
 };
 use concord_platform::HomeDir;
 use concord_rules::{
@@ -24,7 +25,6 @@ use md5::{Digest, Md5};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use super::fetch::download_spilled_ok;
 use super::geo::{GEO_REPARSES, GeoUpdater};
 use super::rule_cache;
 use crate::error::{ResourceError, RuleLoadError};
@@ -146,6 +146,7 @@ pub(crate) struct RuleProviders {
     fetcher: Arc<dyn Fetcher>,
     events: Arc<dyn EventSink>,
     route: Arc<RouteCounters>,
+    etag_support: bool,
 }
 
 impl RuleProviders {
@@ -167,7 +168,8 @@ impl RuleProviders {
         let dir = home.join(rule_cache::DIR);
         for def in defs {
             let handle = store.declare(&def.name, def.behavior.map(behavior_of));
-            let confine = |path: &str| home.confine(path).map_err(RuleLoadError::path(&def, path));
+            let confine =
+                |path: &str| confine_source(&home, path).map_err(RuleLoadError::path(&def, path));
             let path = match &def.source {
                 RuleSource::File { path } => Some(confine(path)?),
                 RuleSource::Http(http) => {
@@ -207,7 +209,14 @@ impl RuleProviders {
             fetcher,
             events,
             route,
+            etag_support: true,
         })
+    }
+
+    /// mihomo's `etag-support`, on unless the profile turns it off.
+    pub fn with_etag_support(mut self, etag_support: bool) -> Self {
+        self.etag_support = etag_support;
+        self
     }
 
     pub fn get(&self, name: &str) -> Option<&Arc<RuleProvider>> {
@@ -448,13 +457,19 @@ impl RuleProviders {
                 }
             }
         }
-        let RuleSource::Http(http) = &provider.def.source else {
+        let (RuleSource::Http(http), Some(path)) = (&provider.def.source, &provider.path) else {
             return Err(ResourceError::Other("no path".to_string()).into());
         };
-        let body = self.download(provider, http).await?;
+        let condition = Revalidation::new(path, &http.url, provider.limit(), self.etag_support);
+        let Response::Body { body, etag } = self.download(http, &condition, provider).await? else {
+            return Err(ResourceError::Status(304).into());
+        };
+        let digest = body.sha256();
+        let payload = Payload::Downloaded(body, path.clone(), None);
         let gate = provider.gate.clone().lock_owned().await;
         if provider.updated_at().is_none() {
-            self.load(provider, gate, body, None).await?;
+            self.load(provider, gate, payload, None).await?;
+            condition.remember(&self.home, digest, etag).await;
         }
         Ok(false)
     }
@@ -466,18 +481,13 @@ impl RuleProviders {
             return Ok(Refresh::Unchanged);
         }
         let load_error = |err| ResourceError::Load(Box::new(err));
-        if let RuleSource::Http(http) = &provider.def.source {
-            let body = self.download(provider, http).await?;
-            let gate = provider.gate.clone().lock_owned().await;
-            return self
-                .load(provider, gate, body, None)
-                .await
-                .map_err(load_error);
-        }
         let path = provider
             .path
             .as_deref()
             .ok_or_else(|| ResourceError::Other("no path".to_string()))?;
+        if let RuleSource::Http(http) = &provider.def.source {
+            return self.revalidate(provider, http, path).await;
+        }
         let gate = provider.gate.clone().lock_owned().await;
         async {
             let (body, _) = self.read_local(provider, path).await?;
@@ -487,16 +497,43 @@ impl RuleProviders {
         .map_err(load_error)
     }
 
-    async fn download(
+    async fn revalidate(
         &self,
         provider: &RuleProvider,
         http: &HttpSource,
-    ) -> Result<Payload, ResourceError> {
-        let path = provider
-            .path
-            .clone()
-            .ok_or_else(|| ResourceError::Other("no path".to_string()))?;
-        let headers = http
+        path: &Path,
+    ) -> Result<Refresh, ResourceError> {
+        let load_error = |err| ResourceError::Load(Box::new(err));
+        Revalidation::read(
+            &self.home,
+            path,
+            &http.url,
+            provider.limit(),
+            self.etag_support,
+        )
+        .await
+        .run(
+            &provider.gate,
+            &self.home,
+            |condition| async move { self.download(http, &condition, provider).await },
+            |gate, payload| async move {
+                self.load(provider, gate, payload, None)
+                    .await
+                    .map_err(load_error)
+            },
+            || provider.set_updated_at(SystemTime::now()),
+            |err| load_error(RuleLoadError::from_io(err)),
+        )
+        .await
+    }
+
+    async fn download(
+        &self,
+        http: &HttpSource,
+        condition: &Revalidation,
+        provider: &RuleProvider,
+    ) -> Result<Response, ResourceError> {
+        let mut headers = http
             .header
             .iter()
             .flat_map(|(name, values)| {
@@ -505,20 +542,21 @@ impl RuleProviders {
                     .map(move |value| (name.clone(), value.clone()))
             })
             .collect();
-        let spilled = download_spilled_ok(
-            &*self.fetcher,
-            FetchRequest {
-                url: http.url.clone(),
-                headers,
-                via_proxy: Some(http.proxy.clone()).filter(|proxy| !proxy.is_empty()),
-                limit: provider.limit(),
-                timeout: PROVIDER_TIMEOUT,
-            },
-            &self.home,
-            self.home.root(),
-        )
-        .await?;
-        Ok(Payload::Downloaded(spilled, path))
+        condition.condition(&mut headers);
+        let request = FetchRequest {
+            url: http.url.clone(),
+            headers,
+            via_proxy: Some(http.proxy.clone()).filter(|proxy| !proxy.is_empty()),
+            limit: provider.limit(),
+            timeout: PROVIDER_TIMEOUT,
+        };
+        let (head, spilled) =
+            download_spilled(&*self.fetcher, request, &self.home, self.home.root())
+                .await
+                .map_err(ResourceError::Fetch)?;
+        condition
+            .answer(&head, spilled)
+            .map_err(ResourceError::Status)
     }
 
     pub async fn side_load(

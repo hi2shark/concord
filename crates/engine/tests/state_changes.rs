@@ -13,11 +13,24 @@ use concord_common::{
     Change, CoreEvent, CoreOptions, EventSink, FindProcessMode, LogLevel, Origin, StateChange,
     TunnelMode,
 };
-use concord_engine::{Engine, EngineConfig, SetupRequest, TunPatch, UpdateRequest};
+use concord_engine::{
+    Engine, EngineConfig, Failure, GeneralPatch, SetupRequest, TunPatch, UpdateRequest,
+};
 use concord_platform::NativePlatform;
 use concord_test_support::notified_until;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+
+trait UpdateAs {
+    async fn update_as(&self, origin: Origin, request: UpdateRequest) -> Result<u64, Failure>;
+}
+
+impl UpdateAs for Arc<Engine> {
+    async fn update_as(&self, origin: Origin, request: UpdateRequest) -> Result<u64, Failure> {
+        let ticket = self.life_ticket()?;
+        self.update_with(ticket, origin, request, None).await
+    }
+}
 
 #[derive(Default)]
 struct Changes {
@@ -49,7 +62,7 @@ impl Rig {
         let changes = Arc::new(Changes::default());
         let engine = Engine::new(EngineConfig {
             sink: changes.clone(),
-            android: false,
+            host: concord_engine::HostProfile::native(),
             platform: Arc::new(NativePlatform::new()),
         });
         let home = tempfile::tempdir().unwrap();
@@ -87,10 +100,11 @@ impl Rig {
 }
 
 fn mode(mode: &str) -> UpdateRequest {
-    UpdateRequest {
+    GeneralPatch {
         mode: TunnelMode::parse(mode),
-        ..UpdateRequest::default()
+        ..GeneralPatch::default()
     }
+    .into()
 }
 
 const SELECT: &str = "mixed-port: 0
@@ -352,11 +366,11 @@ rules:
 fn patches() -> Vec<(&'static str, UpdateRequest)> {
     fn patch(
         name: &'static str,
-        set: impl FnOnce(&mut UpdateRequest),
+        set: impl FnOnce(&mut GeneralPatch),
     ) -> (&'static str, UpdateRequest) {
-        let mut request = UpdateRequest::default();
-        set(&mut request);
-        (name, request)
+        let mut patch = GeneralPatch::default();
+        set(&mut patch);
+        (name, patch.into())
     }
     let cidrs = || Some(vec!["192.168.0.0/16".parse().unwrap()]);
     vec![

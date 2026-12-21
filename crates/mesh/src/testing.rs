@@ -109,8 +109,8 @@ struct TestPlatform;
 #[cfg(test)]
 #[async_trait]
 impl Platform for TestPlatform {
-    fn protect(&self, _socket: RawSocket) -> bool {
-        true
+    fn protect(&self, _socket: RawSocket) -> concord_platform::Protection {
+        concord_platform::Protection::Protected
     }
 
     async fn find_owner(&self, _flow: &FlowKey) -> Option<ProcessInfo> {

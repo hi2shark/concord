@@ -24,6 +24,16 @@ use hickory_proto::rr::{Name, RData, Record, RecordType};
 
 use support::*;
 
+impl crate::Resolver {
+    fn is_exist_fake_ip(&self, ip: IpAddr) -> bool {
+        self.enhancer.fake_ip_enabled() && self.enhancer.pools().any(|pool| pool.exists(ip))
+    }
+
+    fn is_fake_broadcast_ip(&self, ip: IpAddr) -> bool {
+        self.enhancer.fake_ip_enabled() && self.enhancer.pools().any(|pool| pool.is_broadcast(ip))
+    }
+}
+
 fn ip(text: &str) -> IpAddr {
     text.parse().unwrap()
 }

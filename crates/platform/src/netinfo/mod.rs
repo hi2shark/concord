@@ -1,5 +1,5 @@
 mod resolv;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(linux_host, test))]
 mod resolved;
 mod select;
 mod tables;
@@ -9,7 +9,7 @@ mod watch;
 mod ifaces;
 #[cfg(target_os = "macos")]
 mod route_macos;
-#[cfg(any(target_os = "linux", target_os = "android", test))]
+#[cfg(any(linux_host, target_os = "android", test))]
 mod route_proc;
 #[cfg(any(windows, test))]
 #[cfg_attr(
@@ -65,7 +65,14 @@ fn read_servers(file: &str) -> Vec<SocketAddr> {
         .unwrap_or_default()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(linux_host, target_os = "macos", test))]
+pub(super) fn without_tun(mut servers: Vec<SocketAddr>, tun: &[IpAddr]) -> Option<Vec<SocketAddr>> {
+    let named = !servers.is_empty();
+    servers.retain(|server| !tun.contains(&server.ip()));
+    (!named || !servers.is_empty()).then_some(servers)
+}
+
+#[cfg(linux_host)]
 pub use resolved::system_upstreams;
 
 #[cfg(windows)]
@@ -73,7 +80,7 @@ pub fn system_dns() -> Vec<SocketAddr> {
     win::system_dns()
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(linux_host, target_os = "android"))]
 pub fn default_interface(excluded: &[String]) -> Option<InterfaceInfo> {
     let name = route_proc::default_interface_name(excluded)?;
     ifaces::by_name(&name)
@@ -89,12 +96,7 @@ pub fn default_interface(excluded: &[String]) -> Option<InterfaceInfo> {
     win::default_interface(excluded)
 }
 
-#[cfg(not(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "macos",
-    windows
-)))]
+#[cfg(not(any(linux_host, target_os = "android", target_os = "macos", windows)))]
 pub fn default_interface(_excluded: &[String]) -> Option<InterfaceInfo> {
     None
 }

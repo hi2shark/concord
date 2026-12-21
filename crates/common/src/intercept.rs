@@ -9,11 +9,68 @@ use crate::{
 };
 use async_trait::async_trait;
 
+/// The name a flow is known by, and where it came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FlowName {
+    Unnamed,
+    /// The name the client asked for, which rules match and the flow is dialed by.
+    Given(Host),
+    /// A name read from the flow's first bytes, which rules match in place of `dialed`, the
+    /// name the flow is dialed by.
+    Sniffed {
+        name: Host,
+        dialed: Option<Host>,
+    },
+}
+
+impl FlowName {
+    /// From the name a flow is dialed by and the one a sniffer read of it.
+    pub fn new(dialed: Option<Host>, sniffed: Option<Host>) -> Self {
+        match (sniffed, dialed) {
+            (Some(name), dialed) => FlowName::Sniffed { name, dialed },
+            (None, Some(host)) => FlowName::Given(host),
+            (None, None) => FlowName::Unnamed,
+        }
+    }
+
+    /// The name rules match.
+    pub fn rule(&self) -> Option<&Host> {
+        match self {
+            FlowName::Unnamed => None,
+            FlowName::Given(host) | FlowName::Sniffed { name: host, .. } => Some(host),
+        }
+    }
+
+    pub fn is_sniffed(&self) -> bool {
+        matches!(self, FlowName::Sniffed { .. })
+    }
+
+    /// Gives a flow rules see no name for (an empty name is none) `name`, read from its first
+    /// bytes; what it is dialed by stays.
+    pub fn sniff_unnamed(&mut self, name: &str) {
+        match self {
+            FlowName::Sniffed { name: rule, .. } if rule.is_empty() => *rule = name.into(),
+            FlowName::Unnamed => {
+                *self = FlowName::Sniffed {
+                    name: name.into(),
+                    dialed: None,
+                };
+            }
+            FlowName::Given(host) if host.is_empty() => {
+                *self = FlowName::Sniffed {
+                    name: name.into(),
+                    dialed: None,
+                };
+            }
+            FlowName::Given(_) | FlowName::Sniffed { .. } => {}
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct InterceptFlow {
     pub meta: FlowMeta,
-    pub host: Option<Host>,
-    pub sniffed: bool,
+    pub name: FlowName,
     pub dst_ip: Option<IpAddr>,
     pub port: u16,
     /// The client flow's timing, which the connections dialed for it take as their own.
@@ -22,6 +79,28 @@ pub struct InterceptFlow {
 }
 
 impl InterceptFlow {
+    /// A flow to `meta.dst` by the name or address it gives, with no DNS history.
+    pub fn to_dst(meta: FlowMeta, timing: ConnTiming) -> Self {
+        let (name, dst_ip) = match &meta.dst {
+            Address::Socket(addr) => (FlowName::Unnamed, Some(addr.ip())),
+            Address::Domain(name, _) => (FlowName::Given(name.clone()), None),
+        };
+        let port = meta.dst.port();
+        InterceptFlow {
+            meta,
+            name,
+            dst_ip,
+            port,
+            timing,
+            dns_queries: Vec::new(),
+        }
+    }
+
+    /// The name rules match, empty for an unnamed flow.
+    pub fn domain(&self) -> &str {
+        self.name.rule().map_or("", Host::as_str)
+    }
+
     pub fn is_inner(&self) -> bool {
         self.meta.inbound.kind == InboundKind::Inner
     }
@@ -32,22 +111,9 @@ impl InterceptFlow {
     }
 
     pub fn retarget(&self, host: &str, port: u16) -> Self {
-        let target = Address::new(host, port);
-        let (host, dst_ip) = match &target {
-            Address::Socket(addr) => (None, Some(addr.ip())),
-            Address::Domain(name, _) => (Some(name.clone()), None),
-        };
         let mut meta = self.meta.clone();
-        meta.dst = target;
-        InterceptFlow {
-            meta,
-            host,
-            sniffed: false,
-            dst_ip,
-            port,
-            timing: self.timing.clone(),
-            dns_queries: Vec::new(),
-        }
+        meta.dst = Address::new(host, port);
+        InterceptFlow::to_dst(meta, self.timing.clone())
     }
 }
 
@@ -276,8 +342,7 @@ mod tests {
                     dst: Address::new("example.test", 443),
                     dscp: 0,
                 },
-                host: Some("example.test".into()),
-                sniffed: false,
+                name: FlowName::Given("example.test".into()),
                 dst_ip: None,
                 port: 443,
                 timing: ConnTiming::default(),
@@ -324,6 +389,33 @@ mod tests {
                 .expect("rejecting route must fail");
             assert_eq!(calls.load(Ordering::SeqCst), 1);
             assert!(err.error.to_string().contains("rejected by the rules"));
+        }
+    }
+
+    #[test]
+    fn only_a_flow_without_a_name_takes_a_sniffed_one() {
+        let host = |name: &str| Host::from(name);
+        let sniffed = |name: &str, dialed: Option<&str>| FlowName::Sniffed {
+            name: host(name),
+            dialed: dialed.map(host),
+        };
+        let cases = [
+            (FlowName::Unnamed, sniffed("c.test", None)),
+            (FlowName::Given(host("")), sniffed("c.test", None)),
+            (
+                sniffed("", Some("a.test")),
+                sniffed("c.test", Some("a.test")),
+            ),
+            (
+                FlowName::Given(host("a.test")),
+                FlowName::Given(host("a.test")),
+            ),
+            (sniffed("b.test", None), sniffed("b.test", None)),
+        ];
+        for (before, after) in cases {
+            let mut name = before.clone();
+            name.sniff_unnamed("c.test");
+            assert_eq!(name, after, "from {before:?}");
         }
     }
 }

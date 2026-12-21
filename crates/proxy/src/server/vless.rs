@@ -143,7 +143,7 @@ fn relay(stream: BoxStream, request: Request, peer: Peer, cx: &Arc<InboundCx>, m
     }
 }
 
-fn read_uvarint(input: &mut &[u8]) -> Option<usize> {
+fn read_uvarint(input: &mut &[u8]) -> Option<u64> {
     let mut val = 0u64;
     for shift in (0..64).step_by(7) {
         let (&byte, rest) = input.split_first()?;
@@ -152,26 +152,70 @@ fn read_uvarint(input: &mut &[u8]) -> Option<usize> {
             if shift == 63 && byte > 1 {
                 return None;
             }
-            return usize::try_from(val | (u64::from(byte) << shift)).ok();
+            return Some(val | (u64::from(byte) << shift));
         }
         val |= u64::from(byte & 0x7f) << shift;
     }
     None
 }
 
-/// The `flow` of the request's addons (`sing-vmess` `vless/protocol.go:85-128`): only field 1
-/// (`0x0a`, Flow) and field 2 (`0x12`, Seed) with uvarint lengths are accepted.
+const WIRE_VARINT: u64 = 0;
+const WIRE_FIXED64: u64 = 1;
+const WIRE_LEN: u64 = 2;
+const WIRE_START_GROUP: u64 = 3;
+const WIRE_END_GROUP: u64 = 4;
+const WIRE_FIXED32: u64 = 5;
+
+const MAX_FIELD: u64 = (1 << 29) - 1;
+const GROUP_MAX_FIELD: u64 = (1 << 31) - 1;
+
+/// protobuf-go bounds a message's field numbers by `MaxValidNumber` but a group's by `int32`
+/// (`internal/impl/decode.go:154`, `encoding/protowire/wire.go:525-531`).
+fn read_tag(input: &mut &[u8], max_field: u64) -> Option<(u64, u64)> {
+    let tag = read_uvarint(input)?;
+    let field = tag >> 3;
+    (1..=max_field).contains(&field).then_some((field, tag & 7))
+}
+
+fn take<'a>(input: &mut &'a [u8], len: u64) -> Option<&'a [u8]> {
+    let (value, rest) = input.split_at_checked(usize::try_from(len).ok()?)?;
+    *input = rest;
+    Some(value)
+}
+
+fn skip_value(field: u64, wire: u64, input: &mut &[u8]) -> Option<()> {
+    match wire {
+        WIRE_VARINT => read_uvarint(input).map(drop),
+        WIRE_FIXED64 => take(input, 8).map(drop),
+        WIRE_LEN => {
+            let len = read_uvarint(input)?;
+            take(input, len).map(drop)
+        }
+        WIRE_START_GROUP => loop {
+            let (inner, wire) = read_tag(input, GROUP_MAX_FIELD)?;
+            if wire == WIRE_END_GROUP {
+                return (inner == field).then_some(());
+            }
+            skip_value(inner, wire, input)?;
+        },
+        WIRE_FIXED32 => take(input, 4).map(drop),
+        _ => None,
+    }
+}
+
+/// Read as mihomo's `proto.Unmarshal` into the proto3 `vless.Addons`
+/// (`listener/sing_vless/service.go:80-92`).
 fn addon_flow(mut addons: &[u8]) -> Option<&[u8]> {
     let mut flow: &[u8] = &[];
-    while let Some((&tag, mut rest)) = addons.split_first() {
-        let len = read_uvarint(&mut rest)?;
-        let (value, tail) = rest.split_at_checked(len)?;
-        match tag {
-            0x0a => flow = value,
-            0x12 => {}
-            _ => return None,
+    while !addons.is_empty() {
+        match read_tag(&mut addons, MAX_FIELD)? {
+            (1, WIRE_LEN) => {
+                let len = read_uvarint(&mut addons)?;
+                flow = take(&mut addons, len)?;
+                std::str::from_utf8(flow).ok()?;
+            }
+            (field, wire) => skip_value(field, wire, &mut addons)?,
         }
-        addons = tail;
     }
     Some(flow)
 }
@@ -282,11 +326,7 @@ mod tests {
         long_seed.extend_from_slice(FLOW_VISION.as_bytes());
         assert_eq!(addon_flow(&long_seed), Some(FLOW_VISION.as_bytes()));
 
-        // Truncated length, unknown tag, trailing unknown tag, bad varint, 10th-byte overflow,
-        // and 10 continuation bytes are all rejected.
         assert_eq!(addon_flow(&[0x0a, 9]), None);
-        assert_eq!(addon_flow(&[0x1a, 1, 0]), None);
-        assert_eq!(addon_flow(&[0x0a, 1, b'x', 0x1a, 0]), None);
         assert_eq!(addon_flow(&[0x0a, 0x80]), None);
         assert_eq!(
             addon_flow(&[
@@ -300,6 +340,71 @@ mod tests {
             ]),
             None
         );
+    }
+
+    fn varint(mut value: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        while value >= 0x80 {
+            out.push(u8::try_from(value & 0x7f).unwrap() | 0x80);
+            value >>= 7;
+        }
+        out.push(u8::try_from(value).unwrap());
+        out
+    }
+
+    fn unknown_fields_then_vision() -> Vec<u8> {
+        let mut addons = vec![
+            0x18, 0x96, 0x01, // field 3, varint
+            0x21, 1, 2, 3, 4, 5, 6, 7, 8, // field 4, fixed64
+            0x2a, 2, b'a', b'b', // field 5, length-delimited
+            0x33, 0x08, 0x01, 0x12, 0x00, 0x34, // field 6, group holding fields 1 and 2
+            0x3d, 1, 2, 3, 4, // field 7, fixed32
+            0x08, 0x05, // field 1 as a varint
+        ];
+        addons.extend(varint((16 << 3) | 2));
+        addons.extend_from_slice(&[1, b'x']);
+        addons.extend_from_slice(&[0x0a, u8::try_from(FLOW_VISION.len()).unwrap()]);
+        addons.extend_from_slice(FLOW_VISION.as_bytes());
+        addons
+    }
+
+    #[test]
+    fn unknown_addons_fields_are_skipped_as_mihomo_skips_them() {
+        assert_eq!(
+            addon_flow(&unknown_fields_then_vision()),
+            Some(FLOW_VISION.as_bytes())
+        );
+        assert_eq!(addon_flow(&[0x1a, 1, 0]), Some(&[][..]));
+        assert_eq!(addon_flow(&[0x0a, 1, b'x', 0x1a, 0]), Some(&b"x"[..]));
+
+        let mut top_field_too_large = varint(((1 << 29) << 3) | 2);
+        top_field_too_large.push(0);
+        let mut group_field_past_top_bound = vec![0x33];
+        group_field_past_top_bound.extend(varint((1 << 29) << 3));
+        group_field_past_top_bound.extend_from_slice(&[0, 0x34]);
+        let mut group_field_too_large = vec![0x33];
+        group_field_too_large.extend(varint((1 << 31) << 3));
+        group_field_too_large.extend_from_slice(&[0, 0x34]);
+        assert_eq!(addon_flow(&group_field_past_top_bound), Some(&[][..]));
+
+        let malformed: [&[u8]; 13] = [
+            &[0x2a, 5, 1],
+            &[0x21, 0, 0, 0],
+            &[0x3d, 0, 0],
+            &[0x18, 0x80],
+            &[0x33, 0x08, 0x01],
+            &[0x33, 0x3c],
+            &[0x34],
+            &[0x1e, 0],
+            &[0x1f, 0],
+            &[0x02, 0],
+            &[0x0a, 1, 0xff],
+            &top_field_too_large,
+            &group_field_too_large,
+        ];
+        for malformed in malformed {
+            assert_eq!(addon_flow(malformed), None, "{malformed:x?}");
+        }
     }
 
     const PLAIN: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
@@ -355,8 +460,6 @@ mod tests {
             None
         );
 
-        // Request with 2-byte-varint Seed + Vision succeeds; corrupt/unknown addons fail even for
-        // a plain user.
         let mut with_seed = vec![VERSION];
         with_seed.extend_from_slice(&user_id(VISION));
         let mut addons = vec![0x12, 0x82, 0x01];
@@ -372,13 +475,24 @@ mod tests {
             Some((Some("vic".into()), Flow::Vision))
         );
 
-        for bad_addons in [&[0x0a, 9][..], &[0x1a, 1, 0][..]] {
-            let mut bad = vec![VERSION];
-            bad.extend_from_slice(&user_id(PLAIN));
-            bad.push(u8::try_from(bad_addons.len()).unwrap());
-            bad.extend_from_slice(bad_addons);
-            bad.extend_from_slice(&[CMD_TCP, 0, 80, 1, 1, 2, 3, 4]);
-            assert_eq!(taken(bad).await, None);
+        let with_addons = |uuid: &str, addons: &[u8]| {
+            let mut request = vec![VERSION];
+            request.extend_from_slice(&user_id(uuid));
+            request.push(u8::try_from(addons.len()).unwrap());
+            request.extend_from_slice(addons);
+            request.extend_from_slice(&[CMD_TCP, 0, 80, 1, 1, 2, 3, 4]);
+            request
+        };
+        assert_eq!(
+            taken(with_addons(VISION, &unknown_fields_then_vision())).await,
+            Some((Some("vic".into()), Flow::Vision))
+        );
+        assert_eq!(
+            taken(with_addons(PLAIN, &[0x1a, 1, 0])).await,
+            Some((Some("pat".into()), Flow::Plain))
+        );
+        for bad_addons in [&[0x0a, 9][..], &[0x2a, 5, 1][..], &[0x1f, 0][..]] {
+            assert_eq!(taken(with_addons(PLAIN, bad_addons)).await, None);
         }
     }
 

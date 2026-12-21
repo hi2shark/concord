@@ -43,7 +43,7 @@ pub struct WatchdogConfig {
 }
 
 impl WatchdogConfig {
-    /// Precedence: host explicit patch > startup CLI > profile YAML.
+    /// Precedence: host explicit patch > startup CLI or the host profile's budget > profile YAML.
     pub fn from_sources(
         host: &concord_common::CoreOptions,
         cli: &concord_common::CoreOptions,
@@ -93,8 +93,8 @@ pub(crate) enum ActivePolicy {
 }
 
 impl ActivePolicy {
-    /// `sing-box v1.15.0-alpha.13` `service/oomkiller/policy.go:44-62` (iOS NetworkExtension
-    /// 50 MiB mode is not supported because Concord has no iOS host).
+    /// `sing-box v1.15.0-alpha.13` `service/oomkiller/policy.go:44-62`. Its iOS NetworkExtension
+    /// mode needs no branch here: that host's profile carries the limit.
     pub(crate) fn select(
         config: WatchdogConfig,
         available_supported: impl FnOnce() -> bool,

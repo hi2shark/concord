@@ -51,9 +51,8 @@ async fn a_commit_starts_its_watchdog_only_once_it_installs() {
             engine.setup(request).await
         }
     });
-    let saved = fx.engine.home().unwrap().join("config.yaml");
     until("the commit did not save the profile", || {
-        std::fs::read(&saved).is_ok_and(|bytes| bytes == text)
+        crate::engine::commit_tests::saved_with(&fx.engine, "memory-limit: 1073741824")
     })
     .await;
     tokio::time::sleep(Duration::from_millis(50)).await;

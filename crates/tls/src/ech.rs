@@ -149,11 +149,87 @@ pub(crate) fn retry_list(err: &io::Error) -> Option<Vec<u8>> {
     if let Some(rejection) = source.downcast_ref::<BoringRejection>() {
         return Some(rejection.retry.clone());
     }
-    match source.downcast_ref::<rustls::Error>()? {
+    rejected_with(source.downcast_ref::<rustls::Error>()?)
+}
+
+/// The `ECHConfigList` a server answered a rejected ECH offer with.
+pub(crate) fn rejected_with(err: &rustls::Error) -> Option<Vec<u8>> {
+    match err {
         rustls::Error::PeerIncompatible(PeerIncompatible::ServerRejectedEncryptedClientHello(
             Some(configs),
         )) if !configs.is_empty() => Some(configs.get_encoding()),
         _ => None,
+    }
+}
+
+/// What is built from the list a server last answered a rejected offer with, which later offers
+/// use in place of what the source's list built. Each rejection with a list replaces it, as each
+/// sing-box rejection becomes the node's list; it lives as long as its holder, which is built once
+/// per source list.
+pub(crate) struct Adopted<T> {
+    last: Mutex<Option<Arc<T>>>,
+}
+
+impl<T> Default for Adopted<T> {
+    fn default() -> Self {
+        Adopted {
+            last: Mutex::new(None),
+        }
+    }
+}
+
+impl<T> Adopted<T> {
+    pub(crate) fn get(&self) -> Option<Arc<T>> {
+        lock(&self.last).clone()
+    }
+
+    /// Makes what `build` makes of `answer` the adopted one and returns it to offer again with;
+    /// `None` when there is no answer or it does not build.
+    pub(crate) fn adopt(
+        &self,
+        answer: Option<Vec<u8>>,
+        build: impl FnOnce(Vec<u8>) -> Result<Arc<T>, TlsError>,
+    ) -> Option<Arc<T>> {
+        let built = build(answer?).ok()?;
+        *lock(&self.last) = Some(built.clone());
+        Some(built)
+    }
+}
+
+/// How one attempt that offered ECH failed.
+pub enum EchFailure<R> {
+    Error(io::Error),
+    /// The server rejected the offer and answered with a list, now adopted; `R` is what the next
+    /// attempt offers.
+    Rejected(R, io::Error),
+}
+
+impl<R> EchFailure<R> {
+    pub fn into_error(self) -> io::Error {
+        match self {
+            EchFailure::Error(err) | EchFailure::Rejected(_, err) => err,
+        }
+    }
+}
+
+impl<R> From<io::Error> for EchFailure<R> {
+    fn from(err: io::Error) -> Self {
+        EchFailure::Error(err)
+    }
+}
+
+/// One dial's ECH budget, sing-box's `echRetry` (`common/tls/client.go:154-170`): an attempt the
+/// server rejected with a list gets one more with what it answered, and that one's error is the
+/// dial's. Each `attempt` opens its own transport; a caller that holds a single one does not
+/// come here.
+pub async fn redial_once<T, R, F>(first: R, mut attempt: impl FnMut(R) -> F) -> io::Result<T>
+where
+    F: Future<Output = Result<T, EchFailure<R>>>,
+{
+    match attempt(first).await {
+        Ok(done) => Ok(done),
+        Err(EchFailure::Error(err)) => Err(err),
+        Err(EchFailure::Rejected(next, _)) => attempt(next).await.map_err(EchFailure::into_error),
     }
 }
 
@@ -265,5 +341,57 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
         assert!(!concord_common::is_refused(&err), "{err}");
+    }
+
+    /// A dial whose first `rejections` attempts are rejected, each answered with the next list.
+    async fn dial(rejections: usize) -> (io::Result<u8>, Vec<u8>) {
+        let mut offered = Vec::new();
+        let result = redial_once(1u8, |list| {
+            offered.push(list);
+            let rejected = offered.len() <= rejections;
+            async move {
+                if rejected {
+                    let err = io::Error::other(format!("rejected {list}"));
+                    Err(EchFailure::Rejected(list + 1, err))
+                } else {
+                    Ok(list)
+                }
+            }
+        })
+        .await;
+        (result, offered)
+    }
+
+    #[tokio::test]
+    async fn a_dial_offers_what_a_rejection_answered_once() {
+        let (result, offered) = dial(1).await;
+        assert_eq!((result.unwrap(), offered), (2, vec![1, 2]));
+        let (result, offered) = dial(2).await;
+        assert_eq!(result.unwrap_err().to_string(), "rejected 2");
+        assert_eq!(offered, vec![1, 2], "no third attempt");
+    }
+
+    #[tokio::test]
+    async fn a_failure_without_an_answer_is_not_dialed_again() {
+        let mut attempts = 0;
+        let err = redial_once((), |()| {
+            attempts += 1;
+            async { Err::<(), _>(EchFailure::Error(io::Error::other("refused"))) }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!((err.to_string(), attempts), ("refused".to_string(), 1));
+    }
+
+    #[test]
+    fn each_answer_replaces_the_adopted_one_and_none_keeps_it() {
+        let adopted = Adopted::<u8>::default();
+        let build = |list: Vec<u8>| Ok(Arc::new(list[0]));
+        assert_eq!(adopted.adopt(Some(vec![1]), build).as_deref(), Some(&1));
+        assert_eq!(adopted.adopt(Some(vec![2]), build).as_deref(), Some(&2));
+        assert_eq!(adopted.adopt(None, build), None);
+        let failing = |_: Vec<u8>| Err(TlsError::Config("bad list".into()));
+        assert_eq!(adopted.adopt(Some(vec![3]), failing), None);
+        assert_eq!(adopted.get().as_deref(), Some(&2));
     }
 }

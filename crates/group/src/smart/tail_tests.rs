@@ -501,7 +501,9 @@ mod tests_history {
         let url = TestUrl::new("http://probe.test/").unwrap();
         let members = Members::for_test(&names(&["a", "b"]), &[1.0; 2]);
         let untested = [NodeHealth::default(), health(&url, &[75; 10])];
-        let mut run = Run::new(CandidateView::from_health(&members, &untested, &url));
+        let mut run = Run::new(CandidateView::from_health_within(
+            &members, &untested, &url, 0,
+        ));
         assert_eq!(run.new_site(), B);
         let node = run.view.name(A).unwrap().clone();
         let site: Arc<str> = Arc::from("early.org");
@@ -515,7 +517,7 @@ mod tests_history {
                 .dial_succeeded(run.now, Duration::from_millis(450));
         }
         let tested = [health(&url, &with_slow(3, 900)), health(&url, &[75; 10])];
-        run.view = CandidateView::from_health(&members, &tested, &url);
+        run.view = CandidateView::from_health_within(&members, &tested, &url, 0);
         assert_eq!(run.new_site(), B);
     }
 

@@ -220,7 +220,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "api-bench"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "concord-api",
  "concord-common",
@@ -423,7 +423,7 @@ checksum = "efbd3e1070bbdf4cd88a75264e18e8a26f7cb5c6949eadf0ceb85fb159cf08f8"
 
 [[package]]
 name = "bench"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "clap",
@@ -874,28 +874,24 @@ dependencies = [
 
 [[package]]
 name = "concord-android"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-swap",
  "async-trait",
- "concord-api",
  "concord-common",
- "concord-controller",
+ "concord-embed",
  "concord-engine",
  "concord-ffi",
  "concord-platform",
- "concord-rpc",
  "log",
  "serde_json",
  "tokio",
- "tokio-util",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
 name = "concord-api"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -917,7 +913,7 @@ dependencies = [
 
 [[package]]
 name = "concord-common"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -935,7 +931,7 @@ dependencies = [
 
 [[package]]
 name = "concord-config"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "age",
  "base64 0.23.1",
@@ -957,7 +953,7 @@ dependencies = [
 
 [[package]]
 name = "concord-controller"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "concord-api",
@@ -985,7 +981,7 @@ dependencies = [
 
 [[package]]
 name = "concord-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "concord-api",
  "concord-controller",
@@ -1009,7 +1005,7 @@ dependencies = [
 
 [[package]]
 name = "concord-dns"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -1042,7 +1038,7 @@ dependencies = [
 
 [[package]]
 name = "concord-download"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1063,7 +1059,7 @@ dependencies = [
 
 [[package]]
 name = "concord-dylib"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "concord-platform",
  "libc",
@@ -1075,11 +1071,11 @@ dependencies = [
 
 [[package]]
 name = "concord-easytier-abi"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "concord-easytier-host"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "concord-dylib",
  "concord-easytier-abi",
@@ -1090,8 +1086,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "concord-embed"
+version = "0.1.1"
+dependencies = [
+ "concord-api",
+ "concord-common",
+ "concord-controller",
+ "concord-engine",
+ "concord-ffi",
+ "concord-platform",
+ "concord-rpc",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "concord-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -1101,6 +1115,7 @@ dependencies = [
  "concord-config",
  "concord-dns",
  "concord-download",
+ "concord-engine",
  "concord-group",
  "concord-inbound",
  "concord-mesh",
@@ -1143,22 +1158,27 @@ dependencies = [
 
 [[package]]
 name = "concord-ffi"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "concord-api",
  "concord-common",
  "concord-engine",
+ "concord-ffi",
+ "concord-inbound",
+ "concord-ipc",
  "concord-platform",
  "concord-rpc",
  "serde_json",
  "tempfile",
+ "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "tracing",
 ]
 
 [[package]]
 name = "concord-group"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -1188,7 +1208,7 @@ dependencies = [
 
 [[package]]
 name = "concord-inbound"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -1197,16 +1217,34 @@ dependencies = [
  "concord-test-support",
  "futures-util",
  "httparse",
+ "libc",
  "socket2",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "tracing",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "concord-ios"
+version = "0.1.1"
+dependencies = [
+ "async-trait",
+ "concord-common",
+ "concord-embed",
+ "concord-engine",
+ "concord-ffi",
+ "concord-platform",
+ "libc",
+ "log",
+ "serde_json",
+ "tracing",
 ]
 
 [[package]]
 name = "concord-ipc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "concord-api",
  "concord-engine",
@@ -1224,7 +1262,7 @@ dependencies = [
 
 [[package]]
 name = "concord-mesh"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -1248,7 +1286,7 @@ dependencies = [
 
 [[package]]
 name = "concord-mitm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aho-corasick",
  "arc-swap",
@@ -1298,7 +1336,7 @@ dependencies = [
 
 [[package]]
 name = "concord-net"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "concord-common",
@@ -1313,7 +1351,7 @@ dependencies = [
 
 [[package]]
 name = "concord-netstack"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "concord-common",
  "concord-platform",
@@ -1324,14 +1362,34 @@ dependencies = [
 ]
 
 [[package]]
-name = "concord-platform"
-version = "0.1.0"
+name = "concord-ohos"
+version = "0.1.1"
 dependencies = [
+ "arc-swap",
  "async-trait",
  "concord-common",
+ "concord-embed",
+ "concord-engine",
+ "concord-ffi",
+ "concord-platform",
+ "log",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "concord-platform"
+version = "0.1.1"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "concord-common",
  "concord-test-support",
+ "http",
  "libc",
  "mio",
+ "percent-encoding",
  "rustls-native-certs",
  "rustls-pki-types",
  "serde_json",
@@ -1339,14 +1397,16 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tikv-jemalloc-sys",
+ "time",
  "tokio",
+ "tokio-util",
  "tracing",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "concord-proto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "schemars",
  "serde",
@@ -1355,7 +1415,7 @@ dependencies = [
 
 [[package]]
 name = "concord-proxy"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes",
  "arc-swap",
@@ -1429,7 +1489,7 @@ dependencies = [
 
 [[package]]
 name = "concord-quic"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake2",
  "bytes",
@@ -1449,7 +1509,7 @@ dependencies = [
 
 [[package]]
 name = "concord-rpc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "concord-api",
  "concord-common",
@@ -1469,7 +1529,7 @@ dependencies = [
 
 [[package]]
 name = "concord-rules"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aho-corasick",
  "arc-swap",
@@ -1493,7 +1553,7 @@ dependencies = [
 
 [[package]]
 name = "concord-test-support"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rcgen",
  "rustls",
@@ -1502,7 +1562,7 @@ dependencies = [
 
 [[package]]
 name = "concord-tls"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes-gcm",
  "arc-swap",
@@ -1538,7 +1598,7 @@ dependencies = [
 
 [[package]]
 name = "concord-transport"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -1568,7 +1628,7 @@ dependencies = [
 
 [[package]]
 name = "concord-tsnet"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "concord-common",
  "concord-dylib",
@@ -1585,7 +1645,7 @@ dependencies = [
 
 [[package]]
 name = "concord-tun"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "concord-common",
@@ -1596,6 +1656,7 @@ dependencies = [
  "core-foundation",
  "futures-util",
  "libc",
+ "md-5",
  "mio",
  "route_manager",
  "rtnetlink",
@@ -1611,7 +1672,7 @@ dependencies = [
 
 [[package]]
 name = "concord-tunnel"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -1632,6 +1693,7 @@ dependencies = [
  "hex",
  "rand",
  "serde_json",
+ "socket2",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -3562,9 +3624,9 @@ dependencies = [
 
 [[package]]
 name = "nix"
-version = "0.31.3"
+version = "0.31.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf20d2fde8ff38632c426f1165ed7436270b44f199fc55284c38276f9db47c3d"
+checksum = "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7"
 dependencies = [
  "bitflags 2.13.2",
  "cfg-if",
@@ -6210,7 +6272,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "concord-config",
  "concord-proto",

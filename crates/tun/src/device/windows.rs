@@ -1,4 +1,5 @@
 use super::*;
+use crate::options::TunOptions;
 
 /// tun-rs answers from wintun's rings without drawing on Tokio's cooperative budget, which only
 /// its wait on an empty read ring does (`vendor/tun-rs/src/async_device/windows/mod.rs`,

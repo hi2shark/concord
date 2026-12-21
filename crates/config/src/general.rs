@@ -70,13 +70,14 @@ pub struct General {
     pub keep_alive_interval: u32,
     pub disable_keep_alive: bool,
     pub global_ua: String,
+    pub etag_support: bool,
     pub geo_auto_update: bool,
     pub geo_update_interval: u32,
     pub external_controller: String,
-    #[cfg(feature = "external-ui")]
-    pub external_ui: String,
     pub secret: String,
     pub external_controller_cors: ControllerCors,
+    pub external_ui: String,
+    pub external_ui_name: String,
     pub memory_watchdog: bool,
     pub memory_limit: u64,
     pub memory_safety_margin: u64,
@@ -109,19 +110,29 @@ impl Default for General {
             keep_alive_interval: 0,
             disable_keep_alive: false,
             global_ua: DEFAULT_GLOBAL_UA.to_string(),
+            etag_support: true,
             geo_auto_update: false,
             geo_update_interval: 24,
             external_controller: String::new(),
-            #[cfg(feature = "external-ui")]
-            external_ui: String::new(),
             secret: String::new(),
             external_controller_cors: ControllerCors::default(),
+            external_ui: String::new(),
+            external_ui_name: String::new(),
             memory_watchdog: false,
             memory_limit: 0,
             memory_safety_margin: 0,
             memory_report_only: false,
         }
     }
+}
+
+/// Never refuses the profile: these count only when the core owns it, and a host's profile
+/// loads whatever they hold.
+fn text_or_skipped(f: &mut Fields<'_>, key: &str) -> String {
+    f.string(key).unwrap_or_else(|_| {
+        f.note_skipped(key, "expected a string");
+        String::new()
+    })
 }
 
 /// mihomo's `lan-allowed-ips` default (`config/config.go`, `UnmarshalRawConfig`).
@@ -206,15 +217,14 @@ impl General {
         if let Some(ua) = f.opt_string("global-ua")? {
             general.global_ua = ua;
         }
+        general.etag_support = f.opt_bool("etag-support")?.unwrap_or(true);
         general.geo_auto_update = f.boolean("geo-auto-update")?;
         general.geo_update_interval =
             f.loose("geo-update-interval", general.geo_update_interval)?;
         general.external_controller = f.string("external-controller")?;
-        #[cfg(feature = "external-ui")]
-        {
-            general.external_ui = f.string("external-ui")?;
-        }
         general.secret = f.string("secret")?;
+        general.external_ui = text_or_skipped(&mut f, "external-ui");
+        general.external_ui_name = text_or_skipped(&mut f, "external-ui-name");
         general.memory_watchdog = f.boolean("memory-watchdog")?;
         general.memory_limit = f.loose("memory-limit", 0)?;
         general.memory_safety_margin = f.loose("memory-safety-margin", 0)?;

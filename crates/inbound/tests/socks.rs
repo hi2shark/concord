@@ -3,7 +3,11 @@ mod common;
 use common::*;
 use concord_common::{Address, InboundKind, Network};
 use concord_inbound::{ListenSpec, ListenerKind};
+#[cfg(unix)]
+use libc::EHOSTUNREACH;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(windows)]
+use windows_sys::Win32::Networking::WinSock::WSAEHOSTUNREACH as EHOSTUNREACH;
 
 fn with_auth(mut spec: ListenSpec) -> ListenSpec {
     spec.authentication = vec![("alice".into(), "secret".into())];
@@ -107,7 +111,7 @@ async fn socks5_wrong_password_is_refused_and_never_reaches_the_handler() {
 }
 
 #[tokio::test]
-async fn socks5_bind_is_closed_without_a_reply() {
+async fn socks5_bind_is_answered_command_not_supported() {
     let run = start(mixed(), Fake::echo()).await;
     let mut stream = connect(run.addr(ListenerKind::Mixed).await).await;
     stream.write_all(&[5, 1, 0]).await.unwrap();
@@ -116,8 +120,28 @@ async fn socks5_bind_is_closed_without_a_reply() {
         .write_all(&[5, 2, 0, 1, 1, 2, 3, 4, 0, 80])
         .await
         .unwrap();
-    assert!(read_to_close(&mut stream).await.is_empty());
+    assert_eq!(
+        read_to_close(&mut stream).await,
+        [5, 7, 0, 1, 0, 0, 0, 0, 0, 0]
+    );
     assert_eq!(run.fake.flow_count(), 0);
+}
+
+#[tokio::test]
+async fn socks5_connect_that_cannot_connect_is_answered_with_the_dial_error() {
+    let run = start(mixed(), Fake::refusing(EHOSTUNREACH)).await;
+    let mut stream = connect(run.addr(ListenerKind::Mixed).await).await;
+    stream.write_all(&[5, 1, 0]).await.unwrap();
+    assert_eq!(read_exact(&mut stream, 2).await, [5, 0]);
+    stream
+        .write_all(&socks5_connect_domain("example.com", 443))
+        .await
+        .unwrap();
+    assert_eq!(
+        read_to_close(&mut stream).await,
+        [5, 4, 0, 1, 0, 0, 0, 0, 0, 0]
+    );
+    assert_eq!(run.fake.flow_count(), 1);
 }
 
 #[tokio::test]

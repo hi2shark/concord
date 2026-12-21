@@ -229,12 +229,13 @@ mod tests {
 
     /// A stack whose outgoing packets come straight back in, with a UDP echo on its own address.
     fn looped() -> Arc<Stack> {
-        let wired = Stack::start(
+        let wired = Stack::start_within(
             &StackConfig {
                 addrs: vec![ADDR.into()],
                 mtu: 1400,
                 gso: false,
             },
+            None,
             &crate::testing::test_tasks(),
         );
         wired.stack.serve_udp(ECHO, |data| Some(data.to_vec()));
@@ -282,12 +283,13 @@ mod tests {
     }
 
     fn undriven() -> super::super::Wired {
-        Stack::start(
+        Stack::start_within(
             &StackConfig {
                 addrs: vec![ADDR.into()],
                 mtu: 1400,
                 gso: false,
             },
+            None,
             &crate::testing::test_tasks(),
         )
     }
@@ -496,12 +498,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_stopped_stack_wakes_a_parked_receive() {
-        let wired = Stack::start(
+        let wired = Stack::start_within(
             &StackConfig {
                 addrs: vec![ADDR.into()],
                 mtu: 1400,
                 gso: false,
             },
+            None,
             &crate::testing::test_tasks(),
         );
         let probe = Arc::new(Probe::default());

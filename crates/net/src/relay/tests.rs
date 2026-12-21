@@ -7,6 +7,13 @@ use tokio::io::{
 
 use super::*;
 
+impl Fault {
+    fn kind(&self) -> io::ErrorKind {
+        let (Fault::Source(err) | Fault::Sink(err) | Fault::Unknown(err)) = self;
+        err.kind()
+    }
+}
+
 #[derive(Default)]
 struct Counters {
     up: AtomicU64,

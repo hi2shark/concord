@@ -124,15 +124,14 @@ dto! {
         pub memory_report_only: Option<bool>,
     }
 
-    #[derive(Default)]
     pub struct ConfigApplyParams {
-        /// Absent applies the `config.yaml` already in the home directory.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub profile: Option<ProfileRef>,
-        /// The profile gives only `proxies`, `proxy-groups`, `sub-rules` and `rules`; every other
-        /// key, the listeners included, comes from here. Rules listed here go before the profile's.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub overlay: Option<Json>,
+        /// Where the profile comes from, with what that source takes besides.
+        pub source: ApplySource,
+    }
+
+    /// What an apply of a host's own profile takes besides the profile.
+    #[derive(Default)]
+    pub struct ApplySetup {
         #[serde(default)]
         pub selection: BTreeMap<String, String>,
         #[serde(default)]
@@ -145,6 +144,26 @@ dto! {
         /// none. A core a host drives takes them from here only, never from the profile.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub tailscale_inbound: Option<TailscaleInbound>,
+    }
+
+    /// What a replay takes from the platform at this start. Nothing here is saved: an absent or
+    /// empty value leaves the controller closed, the loopback credential cleared and no CA
+    /// trusted, whatever an earlier apply or replay gave.
+    #[derive(Default)]
+    pub struct PlatformInput {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub secret: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub host_credential: Option<String>,
+        /// As `Options.mitmTrustedCa`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub mitm_trusted_ca: Option<String>,
+        /// Where the controller listens and which origins may call it, for a host that has
+        /// saved nothing yet and starts from its legacy setup; a saved apply keeps its own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub external_controller: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub external_controller_cors: Option<ControllerCorsPatch>,
     }
 
     /// Ports of the node's own tailnet addresses, each leading to the same port of loopback.
@@ -184,6 +203,55 @@ dto! {
 
     pub struct ConfigApplyResult {
         pub warnings: Vec<Warning>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub compose: Option<ComposeReport>,
+        /// The SHA-256 of the profile a host's apply saved.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub digest: Option<String>,
+    }
+
+    #[derive(Default)]
+    pub struct ComposeReport {
+        /// Inbounds suppressed after the script whose settings the patch did not replace or delete.
+        pub inbounds: u64,
+        pub removed: Vec<String>,
+        pub host_effects: Vec<String>,
+        pub unresolved: Vec<String>,
+    }
+
+    pub struct ConfigComposeParams {
+        pub compose: Json,
+        #[serde(flatten)]
+        pub setup: ApplySetup,
+    }
+
+    pub struct ProfilePreviewParams {
+        pub compose: Json,
+        #[serde(default)]
+        pub sections: Vec<String>,
+        #[serde(default)]
+        pub document: bool,
+    }
+
+    pub struct ProfilePreview {
+        pub proxies: Vec<OutboundRef>,
+        pub proxy_groups: Vec<OutboundRef>,
+        pub rules: u64,
+        pub match_rules: Vec<String>,
+        pub sections: BTreeMap<String, SectionPreview>,
+        pub report: ComposeReport,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub document: Option<String>,
+        /// The `digest` an apply would answer; it covers the profile's text only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub digest: Option<String>,
+    }
+
+    pub struct SectionPreview {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub value: Option<Json>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub error: Option<Issue>,
     }
 
     pub struct TunPatch {
@@ -274,22 +342,6 @@ dto! {
         pub output: Output,
     }
 
-    pub struct ConfigReadParams {
-        pub profile: ProfileRef,
-        #[serde(default)]
-        pub output: Output,
-    }
-
-    pub struct ConfigReadResult {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub config: Option<Json>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub file: Option<String>,
-        /// Bytes written, for a file output.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub size: Option<u64>,
-    }
-
     pub struct ProfileParams {
         pub profile: ProfileRef,
     }
@@ -309,19 +361,65 @@ dto! {
         pub kind: String,
     }
 
-    pub struct ProfileOutbounds {
-        pub proxies: Vec<OutboundRef>,
-        pub proxy_groups: Vec<OutboundRef>,
-    }
-
-    pub struct ProfileBuildParams {
-        pub profile: ProfileRef,
-        pub overlay: Json,
-        #[serde(default)]
-        pub output: Output,
-    }
-
     pub struct ClearEffectParams {
         pub profile_id: i64,
     }
+}
+
+/// Where `config.apply` takes its profile. Every source but `replay` takes an [`ApplySetup`]
+/// beside its own fields; `replay` takes only what it names, as it applies what the last apply
+/// saved.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum ApplySource {
+    /// A file that is the whole profile, inside the home directory for a core running elevated.
+    /// One that does not load leaves the built-in default, reported as rejected.
+    Whole {
+        path: String,
+        #[serde(flatten)]
+        setup: ApplySetup,
+    },
+    Compose {
+        compose: Json,
+        #[serde(flatten)]
+        setup: ApplySetup,
+    },
+    /// The built-in default, for a profile the host could not make; `reason` says why.
+    Fallback {
+        reason: String,
+        #[serde(flatten)]
+        setup: ApplySetup,
+    },
+    /// What the last apply saved in the home directory, as it was accepted.
+    Replay(ReplaySource),
+}
+
+/// A replay: what the home's saved apply holds, with the platform's input at this start. A
+/// home with no saved apply answers `conflict` `accepted_absent`, one whose saved apply cannot
+/// be read `accepted_damaged`; in both, `legacy` with the home's `config.yaml` runs instead.
+#[derive(
+    Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReplaySource {
+    #[serde(default)]
+    pub platform: PlatformInput,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy: Option<LegacySetup>,
+}
+
+/// The parameters a host kept for `config.yaml` before applies were saved; a replay runs them
+/// with that file only while the home holds no saved apply. Credentials are not among them: the
+/// replay's `platform` gives those.
+#[derive(
+    Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LegacySetup {
+    #[serde(default)]
+    pub selection: BTreeMap<String, String>,
+    #[serde(default)]
+    pub options: Options,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale_inbound: Option<TailscaleInbound>,
 }

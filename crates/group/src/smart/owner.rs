@@ -17,7 +17,7 @@ use crate::outbounds::Outbounds;
 #[cfg(test)]
 std::thread_local! {
     static TABLE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static SITE_NAME_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static SITE_NAME_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CANDIDATES_MID_SCAN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -25,11 +25,6 @@ std::thread_local! {
 #[cfg(test)]
 pub(crate) fn take_table_builds() -> usize {
     TABLE_BUILDS.with(|builds| builds.replace(0))
-}
-
-#[cfg(test)]
-pub(super) fn take_site_name_lookups() -> usize {
-    SITE_NAME_LOOKUPS.with(|lookups| lookups.replace(0))
 }
 
 #[cfg(test)]
@@ -101,31 +96,6 @@ impl<'a> CandidateView<'a> {
                 low_median: ms,
                 third_slowest: ms,
             })
-        });
-        CandidateView {
-            members,
-            base_scores,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn from_health(
-        members: &'a Members,
-        health: &[crate::health::NodeHealth],
-        url: &crate::TestUrl,
-    ) -> CandidateView<'a> {
-        Self::from_health_within(members, health, url, 0)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn from_health_within(
-        members: &'a Members,
-        health: &[crate::health::NodeHealth],
-        url: &crate::TestUrl,
-        tolerance: u16,
-    ) -> CandidateView<'a> {
-        let base_scores = scores(members, tolerance, |index, _| {
-            health.get(index)?.delays_for(url)
         });
         CandidateView {
             members,
@@ -474,6 +444,29 @@ impl SmartFlow {
     pub fn finish(self, end: FlowEnd) {
         for (group, tap) in self.taps {
             run(&group, tap.finish(end));
+        }
+    }
+}
+
+#[cfg(test)]
+mod fixtures {
+    use super::{CandidateView, scores};
+    use crate::group::Members;
+
+    impl<'a> CandidateView<'a> {
+        pub(crate) fn from_health_within(
+            members: &'a Members,
+            health: &[crate::health::NodeHealth],
+            url: &crate::TestUrl,
+            tolerance: u16,
+        ) -> CandidateView<'a> {
+            let base_scores = scores(members, tolerance, |index, _| {
+                health.get(index)?.delays_for(url)
+            });
+            CandidateView {
+                members,
+                base_scores,
+            }
         }
     }
 }

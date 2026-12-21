@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use concord_api::{Control, ControlService, Delivery, EventStream};
-use concord_proto::ApiError;
 use concord_proto::types::{CoreInitParams, Empty, LogEntry, LogLevel, LogWatchParams};
+use concord_proto::{ApiError, ErrorData};
 use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
 
@@ -18,6 +18,8 @@ pub const USAGE: &str = "\
 Usage: concord run [-c <file>] [-d <directory>] [options]
 
   -c, -f, --config <file>             The Clash profile to run [default: <directory>/config.yaml]
+      --compose <file>                A recipe that makes the profile, set over one the profile
+                                      file holds; its source defaults to that file
   -d, --directory <directory>         Home of the working config, geo data and provider caches
                                       [default: ~/.config/concord]
       --memory-watchdog               Enable the process memory watchdog (Available mode)
@@ -40,6 +42,7 @@ pub enum Command {
 #[derive(Debug, PartialEq)]
 pub struct Options {
     pub config: Option<PathBuf>,
+    pub compose: Option<PathBuf>,
     pub home: PathBuf,
     pub memory_watchdog: Option<bool>,
     pub memory_limit: Option<u64>,
@@ -49,6 +52,7 @@ pub struct Options {
 
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
     let mut config = None;
+    let mut compose = None;
     let mut home = None;
     let mut memory_watchdog = None;
     let mut memory_limit = None;
@@ -61,6 +65,10 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
             "-c" | "-f" | "--config" => {
                 let value = args.next().ok_or_else(|| format!("{arg} needs a value"))?;
                 config = Some(PathBuf::from(value));
+            }
+            "--compose" => {
+                let value = args.next().ok_or_else(|| format!("{arg} needs a value"))?;
+                compose = Some(PathBuf::from(value));
             }
             "-d" | "--directory" => {
                 let value = args.next().ok_or_else(|| format!("{arg} needs a value"))?;
@@ -93,6 +101,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
     };
     Ok(Command::Run(Options {
         config,
+        compose,
         home,
         memory_watchdog,
         memory_limit,
@@ -162,6 +171,7 @@ async fn start(control: &Arc<Control>, options: &Options) -> Result<PathBuf, Str
         memory_report_only: options.memory_report_only,
         ..Default::default()
     });
+    point(control, options).map_err(|err| err.to_string())?;
     load(control, options, &home).await?;
     control
         .engine_start(Empty {})
@@ -170,23 +180,51 @@ async fn start(control: &Arc<Control>, options: &Options) -> Result<PathBuf, Str
     Ok(home)
 }
 
+/// Tells the core which files a reload reads, so that it, not each reload, picks among them.
+fn point(control: &Control, options: &Options) -> std::io::Result<()> {
+    let config = options.config.as_deref().map(absolute).transpose()?;
+    let compose = options.compose.as_deref().map(absolute).transpose()?;
+    control.set_started_from(config, compose);
+    Ok(())
+}
+
+fn absolute(path: &Path) -> std::io::Result<PathBuf> {
+    std::path::absolute(path)
+        .map_err(|err| std::io::Error::new(err.kind(), format!("{}: {err}", path.display())))
+}
+
 /// Applies the profile `-f` names, which the working copy takes once it is installed, or the
 /// working copy itself, which is read once and not written back. A bad edit followed by SIGHUP
 /// leaves the running config and the working copy alone.
 async fn load(control: &Control, options: &Options, home: &Path) -> Result<(), String> {
     let source = match options.config.as_deref() {
-        Some(config) => {
-            let source = std::path::absolute(config)
-                .map_err(|err| format!("{}: {err}", config.display()))?;
-            control.set_profile_source(source.clone());
-            source
-        }
+        Some(config) => absolute(config).map_err(|err| err.to_string())?,
         None => home.join(CONFIG_FILE),
     };
-    let applied = control
+    let applied = match control
         .reload_profile_as(concord_api::Origin::Host, concord_api::Reload::Started)
         .await
-        .map_err(|err| format!("{}: {err}", source.display()))?;
+    {
+        Ok(applied) => applied,
+        // Only a recipe falls back, and only while no config is in force: the core runs the
+        // built-in default, which a controller can replace.
+        Err(err)
+            if matches!(
+                err.data,
+                ErrorData::Rejected {
+                    fell_back: Some(true),
+                    ..
+                }
+            ) =>
+        {
+            write_log(
+                LogLevel::Error,
+                &format!("{}: {err}; running the built-in default", source.display()),
+            );
+            return Ok(());
+        }
+        Err(err) => return Err(format!("{}: {err}", source.display())),
+    };
     for warning in applied.warnings {
         write_log(
             LogLevel::Warning,
@@ -367,6 +405,7 @@ mod tests {
     fn config_and_directory_are_read_in_either_spelling() {
         let expected = Command::Run(Options {
             config: Some(PathBuf::from("a.yaml")),
+            compose: None,
             home: PathBuf::from("home"),
             memory_watchdog: None,
             memory_limit: None,
@@ -376,6 +415,7 @@ mod tests {
         assert_eq!(parse_args(&["-c", "a.yaml", "-d", "home"]), Ok(expected));
         let expected = Command::Run(Options {
             config: Some(PathBuf::from("a.yaml")),
+            compose: None,
             home: PathBuf::from("home"),
             memory_watchdog: Some(true),
             memory_limit: Some(104_857_600),
@@ -407,7 +447,7 @@ mod tests {
         let bus = concord_api::EventBus::new();
         let engine = concord_engine::Engine::new(concord_engine::EngineConfig {
             sink: bus.clone(),
-            android: false,
+            host: concord_engine::HostProfile::native(),
             platform: Arc::new(concord_platform::NativePlatform::new()),
         });
         let control = Control::new(
@@ -443,6 +483,7 @@ mod tests {
         let control = standalone_control(dir.path()).await;
         let options = Options {
             config: Some(config.clone()),
+            compose: None,
             home: dir.path().to_path_buf(),
             memory_watchdog: None,
             memory_limit: None,
@@ -491,6 +532,151 @@ mod tests {
         control.shutdown().await;
     }
 
+    async fn load(control: &Control, options: &Options, home: &Path) -> Result<(), String> {
+        point(control, options).map_err(|err| err.to_string())?;
+        super::load(control, options, home).await
+    }
+
+    fn run_options(home: &Path, config: Option<&str>, compose: Option<&str>) -> Options {
+        Options {
+            config: config.map(|name| home.join(name)),
+            compose: compose.map(|name| home.join(name)),
+            home: home.to_path_buf(),
+            memory_watchdog: None,
+            memory_limit: None,
+            memory_safety_margin: None,
+            memory_report_only: None,
+        }
+    }
+
+    async fn general(control: &Control) -> concord_proto::types::GeneralState {
+        control.config_general(Empty {}).await.unwrap()
+    }
+
+    const RECIPE: &str = "compose:\n  source: {path: source.yaml}\n  patch:\n    \
+                          - {op: replace, path: /mode, value: global}\n";
+
+    #[tokio::test]
+    async fn a_recipe_file_runs_and_a_reload_that_makes_nothing_keeps_what_it_made() {
+        use concord_proto::types::TunnelMode;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.yaml");
+        std::fs::write(&source, "mixed-port: 0\nmode: direct\n").unwrap();
+        std::fs::write(dir.path().join("recipe.yaml"), RECIPE).unwrap();
+        let control = standalone_control(dir.path()).await;
+        let options = run_options(dir.path(), Some("recipe.yaml"), None);
+        load(&control, &options, dir.path()).await.unwrap();
+        assert_eq!(general(&control).await.mode, TunnelMode::Global);
+        let working = std::fs::read_to_string(dir.path().join(CONFIG_FILE)).unwrap();
+        assert!(working.contains(source.to_str().unwrap()), "{working}");
+
+        std::fs::write(&source, "mixed-port: 0\nlog-level: error\n").unwrap();
+        load(&control, &options, dir.path()).await.unwrap();
+        assert_eq!(general(&control).await.log_level, LogLevel::Error);
+
+        std::fs::write(&source, "mixed-port: 0\ndns: false\n").unwrap();
+        let kept = load(&control, &options, dir.path()).await.unwrap_err();
+        assert!(kept.contains("dns"), "{kept}");
+        let general_now = general(&control).await;
+        assert_eq!(
+            (general_now.mode, general_now.log_level),
+            (TunnelMode::Global, LogLevel::Error)
+        );
+        control.shutdown().await;
+
+        std::fs::write(&source, "mixed-port: 0\nlog-level: info\n").unwrap();
+        let control = standalone_control(dir.path()).await;
+        load(&control, &run_options(dir.path(), None, None), dir.path())
+            .await
+            .unwrap();
+        let general_now = general(&control).await;
+        assert_eq!(
+            (general_now.mode, general_now.log_level),
+            (TunnelMode::Global, LogLevel::Info)
+        );
+        control.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_profile_fed_once_through_a_pipe_is_read_once() {
+        use concord_proto::types::TunnelMode;
+        let dir = tempfile::tempdir().unwrap();
+        let feed = dir.path().join("feed.yaml");
+        let made = std::process::Command::new("mkfifo").arg(&feed).status();
+        assert!(made.unwrap().success());
+        std::fs::write(
+            dir.path().join("cli.yaml"),
+            "compose:\n  patch:\n    - {op: replace, path: /mode, value: global}\n",
+        )
+        .unwrap();
+        let writer = feed.clone();
+        std::thread::spawn(move || std::fs::write(writer, "mixed-port: 0\nmode: direct\n"));
+        let control = standalone_control(dir.path()).await;
+        let options = run_options(dir.path(), Some("feed.yaml"), Some("cli.yaml"));
+        let wait = std::time::Duration::from_secs(10);
+        let Ok(loaded) = tokio::time::timeout(wait, load(&control, &options, dir.path())).await
+        else {
+            std::thread::spawn(move || std::fs::write(feed, ""));
+            panic!("the pipe was opened a second time");
+        };
+        loaded.unwrap();
+        assert_eq!(general(&control).await.mode, TunnelMode::Global);
+        control.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_first_start_on_a_recipe_that_makes_nothing_runs_the_default() {
+        use concord_proto::types::TunnelMode;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("recipe.yaml"), RECIPE).unwrap();
+        let control = standalone_control(dir.path()).await;
+        let options = run_options(dir.path(), Some("recipe.yaml"), None);
+        load(&control, &options, dir.path()).await.unwrap();
+        assert_eq!(general(&control).await.mode, TunnelMode::Rule);
+        std::fs::write(dir.path().join("source.yaml"), "mixed-port: 0\n").unwrap();
+        load(&control, &options, dir.path()).await.unwrap();
+        assert_eq!(general(&control).await.mode, TunnelMode::Global);
+        control.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_runtime_recipe_outranks_the_command_line_which_outranks_the_file() {
+        use concord_proto::types::{ApplySetup, ApplySource, ConfigApplyParams, TunnelMode};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("source.yaml"),
+            "mixed-port: 0\nmode: direct\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("cli.yaml"),
+            "compose:\n  patch:\n    - {op: replace, path: /mode, value: global}\n",
+        )
+        .unwrap();
+        let control = standalone_control(dir.path()).await;
+        let options = run_options(dir.path(), Some("source.yaml"), Some("cli.yaml"));
+        load(&control, &options, dir.path()).await.unwrap();
+        assert_eq!(general(&control).await.mode, TunnelMode::Global);
+
+        let compose = serde_json::json!({
+            "source": {"path": "source.yaml"},
+            "patch": [{"op": "replace", "path": "/mode", "value": "rule"}],
+        });
+        let source = ApplySource::Compose {
+            compose,
+            setup: ApplySetup::default(),
+        };
+        control
+            .config_apply(ConfigApplyParams { source })
+            .await
+            .unwrap();
+        assert_eq!(general(&control).await.mode, TunnelMode::Rule);
+        load(&control, &options, dir.path()).await.unwrap();
+        assert_eq!(general(&control).await.mode, TunnelMode::Rule);
+        control.shutdown().await;
+    }
+
     #[tokio::test]
     async fn cli_watchdog_options_survive_sighup_and_controller_reload() {
         let dir = tempfile::tempdir().unwrap();
@@ -499,6 +685,7 @@ mod tests {
         let control = standalone_control(dir.path()).await;
         let options = Options {
             config: Some(config.clone()),
+            compose: None,
             home: dir.path().to_path_buf(),
             memory_watchdog: Some(true),
             memory_limit: Some(256 << 20),

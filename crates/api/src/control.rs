@@ -1,5 +1,4 @@
 use std::future::Future;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use concord_common::mesh::MeshControl;
@@ -17,6 +16,7 @@ use crate::stream::Subscription;
 #[cfg(unix)]
 use crate::fds::AdoptedFds;
 
+mod compose;
 mod config;
 mod lifecycle;
 pub(crate) mod mesh;
@@ -48,10 +48,10 @@ pub struct ControlOptions {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ControllerSettings {
     pub address: String,
-    #[cfg(feature = "external-ui")]
-    pub external_ui: std::path::PathBuf,
     pub secret: String,
     pub cors: ControllerCors,
+    /// The directory served under `/ui/`; only a profile the core owns sets it.
+    pub external_ui: Option<concord_engine::ServedDir>,
 }
 
 pub struct Control {
@@ -64,7 +64,6 @@ pub struct Control {
     /// The last failure and the lifetime it happened in; it shows only while that lifetime lasts.
     failed: Mutex<Option<(Option<LifeTicket>, String)>>,
     controller: watch::Sender<ControllerSettings>,
-    profile_source: Mutex<Option<PathBuf>>,
     #[cfg(unix)]
     fds: AdoptedFds,
 }
@@ -114,7 +113,6 @@ impl Control {
                 status,
                 failed: Mutex::new(None),
                 controller: watch::Sender::new(ControllerSettings::default()),
-                profile_source: Mutex::new(None),
                 #[cfg(unix)]
                 fds: AdoptedFds::default(),
             }

@@ -12,6 +12,8 @@ mod abi;
 mod callback;
 mod dart;
 mod hub;
+#[cfg(all(unix, feature = "listen"))]
+mod listen;
 
 #[cfg(unix)]
 pub use abi::concord_adopt_fd;
@@ -20,6 +22,8 @@ pub use abi::{
 };
 pub use callback::{Deliver, Release};
 pub use hub::{Hub, Receiver, hub, install, set_notice};
+#[cfg(all(unix, feature = "listen"))]
+pub use listen::{ListenError, concord_listen, concord_listen_stop};
 
 #[cfg(test)]
 mod tests;

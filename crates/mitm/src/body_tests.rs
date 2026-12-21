@@ -422,7 +422,7 @@ async fn elevated_file_body_refuses_post_compile_symlink_parent_swap_and_hard_li
         tokio_util::sync::CancellationToken::new(),
     );
 
-    let body = file_body(home.clone(), file_path.clone(), &tasks)
+    let body = file_body(home.clone(), file_path.clone(), None, &tasks)
         .await
         .unwrap();
     assert_eq!(drain(body).await, payload);
@@ -432,7 +432,7 @@ async fn elevated_file_body_refuses_post_compile_symlink_parent_swap_and_hard_li
     let secret = dir.path().join("secret.bin");
     std::fs::write(&secret, b"secret-bytes").unwrap();
     std::fs::hard_link(&secret, &file_path).unwrap();
-    let Err(err) = file_body(home.clone(), file_path.clone(), &tasks).await else {
+    let Err(err) = file_body(home.clone(), file_path.clone(), None, &tasks).await else {
         panic!("hard-linked file_body must be rejected when elevated");
     };
     assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
@@ -441,7 +441,7 @@ async fn elevated_file_body_refuses_post_compile_symlink_parent_swap_and_hard_li
     std::fs::remove_dir_all(&sub).unwrap();
     std::fs::write(outside.path().join("big.bin"), b"outside-secret").unwrap();
     symlink(outside.path(), &sub).unwrap();
-    let Err(err) = file_body(home, file_path, &tasks).await else {
+    let Err(err) = file_body(home, file_path, None, &tasks).await else {
         panic!("symlink-parent file_body must be rejected");
     };
     assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
@@ -914,7 +914,7 @@ fn file_body_tracks_blocking_open_in_tasks_tracker() {
             tracker.clone(),
             tokio_util::sync::CancellationToken::new(),
         );
-        let fut = tokio::spawn(async move { file_body(home, file_path, &tasks).await });
+        let fut = tokio::spawn(async move { file_body(home, file_path, None, &tasks).await });
         tokio::task::yield_now().await;
         assert_eq!(
             tracker.len(),

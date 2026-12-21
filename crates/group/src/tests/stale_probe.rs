@@ -80,7 +80,8 @@ async fn a_manual_test_that_outlives_a_network_change_does_not_bind_a_site_elsew
         .node("a")
         .unwrap()
         .health()
-        .median_delay_for(&key(TEST_URL));
+        .delays_for(&key(TEST_URL))
+        .map(|delays| delays.median);
     assert_eq!(median, Some(20));
     assert_eq!(rig.leaf_at("g", "new.org"), "a");
 

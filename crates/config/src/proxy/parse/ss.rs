@@ -27,9 +27,9 @@ pub(super) fn parse_ss(f: &mut Fields<'_>, caps: &Capabilities) -> R<SsOpts> {
                 .opt_string("host")?
                 .unwrap_or_else(|| "bing.com".to_string());
             if mode != "tls" && mode != "http" {
-                return Err(Fail::Hard(ConfigError::new(
-                    "'plugin-opts.mode': obfs mode error",
-                )));
+                return Err(Fail::Hard(ConfigError::new(format!(
+                    "'plugin-opts.mode': obfs mode error: {mode}"
+                ))));
             }
             Some(SsPlugin::Obfs { mode, host })
         }
@@ -44,9 +44,10 @@ pub(super) fn parse_ss(f: &mut Fields<'_>, caps: &Capabilities) -> R<SsOpts> {
                 },
             )?;
             if plugin.mode != "websocket" {
-                return Err(Fail::Hard(ConfigError::new(
-                    "'plugin-opts.mode': obfs mode error",
-                )));
+                return Err(Fail::Hard(ConfigError::new(format!(
+                    "'plugin-opts.mode': obfs mode error: {}",
+                    plugin.mode
+                ))));
             }
             Some(if plugin_name == "gost-plugin" {
                 SsPlugin::Gost(Box::new(plugin))
@@ -55,10 +56,11 @@ pub(super) fn parse_ss(f: &mut Fields<'_>, caps: &Capabilities) -> R<SsOpts> {
             })
         }
         "jls" => Some(SsPlugin::Jls(jls_plugin(plugin_fields(&plugin_map))?)),
-        "shadow-tls" => Some(SsPlugin::ShadowTls(shadow_tls_opts(plugin_fields(
-            &plugin_map,
-        ))?)),
-        _ => return quarantine("'plugin': unknown shadowsocks plugin"),
+        "shadow-tls" => Some(SsPlugin::ShadowTls(shadow_tls_opts(
+            plugin_fields(&plugin_map),
+            &format!("ss {server}:{port}"),
+        )?)),
+        other => return quarantine(format!("unknown shadowsocks plugin '{other}'")),
     };
     Ok(SsOpts {
         server,
@@ -81,9 +83,12 @@ fn websocket_plugin(o: &mut Fields<'_>, caps: &Capabilities, gost: bool) -> R<V2
             .unwrap_or_else(|| "bing.com".to_string()),
         path: o.string("path")?,
         tls,
-        ech: if !gost || tls {
+        ech: if tls {
             ech_opts(o, caps)?
         } else {
+            if !gost {
+                let _ = o.sub("ech-opts")?;
+            }
             None
         },
         fingerprint: o.string("fingerprint")?,

@@ -2068,6 +2068,9 @@ pub(super) mod tests {
     /// drain cleanly even while a caller retains an extra `Arc<Tunnel>`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn fail_and_halt_parent_cancel_detach_before_closing_rx_even_with_held_tunnel_r17_3() {
+        if !concord_proxy::stack::INLINE_RX_SUPPORTED {
+            return;
+        }
         use std::sync::mpsc as std_mpsc;
 
         for trigger_fail in [true, false] {
@@ -2167,6 +2170,9 @@ pub(super) mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn f315_backlog_parent_cancel_and_swap_never_close_rx_before_inline_borrow_exits() {
+        if !concord_proxy::stack::INLINE_RX_SUPPORTED {
+            return;
+        }
         use std::net::SocketAddr;
         use std::sync::mpsc as std_mpsc;
 
@@ -2204,9 +2210,6 @@ pub(super) mod tests {
                 .await
                 .expect("send task handle not captured")
                 .unwrap();
-            if !concord_proxy::stack::INLINE_RX_SUPPORTED {
-                assert!(h.bridge.attach_inline(first.stack.clone()));
-            }
             assert!(!h.bridge.is_inline_idle());
 
             // Drive send into wait_writable and fill OUTBOUND_QUEUE + inner.tx.queue backlog so
@@ -2344,6 +2347,9 @@ pub(super) mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn f265_f239_detach_timeout_reports_failure_defers_cleanup_and_blocks_readmission_until_borrow_exits()
      {
+        if !concord_proxy::stack::INLINE_RX_SUPPORTED {
+            return;
+        }
         use std::sync::mpsc as std_mpsc;
 
         for swap_trigger in [true, false] {
@@ -2370,9 +2376,6 @@ pub(super) mod tests {
             let receipt = h.attempt.receipt.clone();
             h.bridge.event(Event::Addrs(r#"{"ipv4":"100.64.0.2"}"#));
             let first = wait_tunnel(&h.slot, SWAP_WAIT).await.unwrap();
-            if !concord_proxy::stack::INLINE_RX_SUPPORTED {
-                assert!(h.bridge.attach_inline(first.stack.clone()));
-            }
             assert!(!h.bridge.is_inline_idle());
 
             let (entered_tx, entered_rx) = std_mpsc::sync_channel(1);

@@ -38,10 +38,6 @@ impl Engine {
         self.table.id_of(seq)
     }
 
-    pub fn connection_count(&self) -> usize {
-        self.table.len()
-    }
-
     pub fn close_connections_by_seq(&self, seqs: &[u64]) {
         self.table.close_seqs(seqs);
     }

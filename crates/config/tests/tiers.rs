@@ -8,8 +8,6 @@ use concord_config::{LoadOptions, Platform, Profile, load_str};
 /// A value for each T0 and T1 key that differs from its default, written as YAML under its
 /// section. Some keys need a neighbour to be read at all, and carry it in the same text.
 const SAMPLES: &[(&str, &str)] = &[
-    #[cfg(feature = "external-ui")]
-    ("external-ui", "external-ui: ui"),
     ("mixed-port", "mixed-port: 7891"),
     ("port", "port: 7892"),
     ("socks-port", "socks-port: 7893"),
@@ -50,6 +48,7 @@ const SAMPLES: &[(&str, &str)] = &[
     ("keep-alive-interval", "keep-alive-interval: 10"),
     ("disable-keep-alive", "disable-keep-alive: true"),
     ("global-ua", "global-ua: sample/1.0"),
+    ("etag-support", "etag-support: false"),
     ("geo-auto-update", "geo-auto-update: true"),
     ("geo-update-interval", "geo-update-interval: 48"),
     ("memory-watchdog", "memory-watchdog: true"),
@@ -62,6 +61,8 @@ const SAMPLES: &[(&str, &str)] = &[
         "external-controller-cors",
         "external-controller-cors: {allow-origins: [\"https://a.test\"]}",
     ),
+    ("external-ui", "external-ui: dashboard"),
+    ("external-ui-name", "external-ui-name: zashboard"),
     ("proxies", "proxies: [{name: a, type: direct}]"),
     (
         "proxy-groups",
@@ -112,7 +113,6 @@ const SAMPLES: &[(&str, &str)] = &[
     ),
     ("dns.use-hosts", "dns: {use-hosts: false}"),
     ("dns.use-system-hosts", "dns: {use-system-hosts: false}"),
-    ("dns.append-system", "dns: {append-system: true}"),
     (
         "dns.respect-rules",
         "dns: {respect-rules: true, proxy-server-nameserver: [\"8.8.8.8\"]}",
@@ -196,6 +196,14 @@ const SAMPLES: &[(&str, &str)] = &[
         "tun: {disable-icmp-forwarding: true}",
     ),
     ("tun.gso", "tun: {gso: true}"),
+    (
+        "tun.include-mac-address",
+        "tun: {enable: true, auto-redirect: true, include-mac-address: ['02:00:00:00:00:01']}",
+    ),
+    (
+        "tun.exclude-mac-address",
+        "tun: {enable: true, auto-redirect: true, exclude-mac-address: ['02:00:00:00:00:01']}",
+    ),
     ("tun.include-interface", "tun: {include-interface: [eth9]}"),
     ("tun.exclude-interface", "tun: {exclude-interface: [eth9]}"),
     ("tun.include-uid", "tun: {include-uid: [1000]}"),
@@ -352,6 +360,14 @@ const BASELINES: &[(&str, &str)] = &[
         "dns: {proxy-server-nameserver: [\"8.8.8.8\"]}",
     ),
     ("sniffer.port-whitelist", "sniffer: {sniffing: [tls]}"),
+    (
+        "tun.include-mac-address",
+        "tun: {enable: true, auto-redirect: true}",
+    ),
+    (
+        "tun.exclude-mac-address",
+        "tun: {enable: true, auto-redirect: true}",
+    ),
     ("mesh.tailscale.enable", ""),
     ("mesh.tailscale", "mesh: {tailscale: {enable: true}}"),
 ];
@@ -416,14 +432,19 @@ fn every_applied_key_changes_what_loads() {
     for (section, tiers) in SECTIONS {
         for key in tiers.t0.iter().chain(tiers.t1) {
             let path = path(section, key);
-            let (empty, _) = loaded(baseline(&path)).unwrap();
-            let (applied, warnings) = match sample(&path).and_then(loaded) {
-                Ok(loaded) => loaded,
-                Err(err) => {
-                    failures.push(format!("{path}: {err}"));
-                    continue;
-                }
-            };
+            let mut options = LoadOptions::default();
+            if path.ends_with("-mac-address") {
+                options.platform = Platform::Linux;
+            }
+            let (empty, _) = loaded_with(baseline(&path), &options).unwrap();
+            let (applied, warnings) =
+                match sample(&path).and_then(|text| loaded_with(text, &options)) {
+                    Ok(loaded) => loaded,
+                    Err(err) => {
+                        failures.push(format!("{path}: {err}"));
+                        continue;
+                    }
+                };
             if applied == empty {
                 failures.push(format!("{path}: loads the same as without it"));
             }

@@ -18,7 +18,8 @@ impl UpstreamLookup for Bootstrap {
 #[tokio::test]
 async fn a_mixed_hosts_answer_never_leaves_an_l3_upstream_a_name() {
     let table = ConnTable::new(Arc::new(NullSink), crate::test_tasks());
-    let tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
+    let tunnel =
+        Tunnel::with_udp_flows(table, LoopbackGuard::new(false), crate::test_tasks(), None);
     let leaf = GateOutbound::direct(true);
     let profile = concord_config::load_str(
         "hosts: {ns.test: [192.0.2.1, 198.18.0.9]}
@@ -49,7 +50,8 @@ dns: {enable: true, enhanced-mode: fake-ip, fake-ip-range: 198.18.0.1/16, namese
 
 async fn retry_through_direct(target: Address) -> Address {
     let table = ConnTable::new(Arc::new(NullSink), crate::test_tasks());
-    let tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
+    let tunnel =
+        Tunnel::with_udp_flows(table, LoopbackGuard::new(false), crate::test_tasks(), None);
     let direct = GateOutbound::direct(true);
     let profile = concord_config::load_str(
         "dns: {enable: true, enhanced-mode: redir-host, nameserver: [192.0.2.3]}
@@ -100,7 +102,8 @@ async fn a_failed_bootstrap_leaves_the_next_smart_member_its_turn() {
     }
 
     let table = ConnTable::new(Arc::new(NullSink), crate::test_tasks());
-    let tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
+    let tunnel =
+        Tunnel::with_udp_flows(table, LoopbackGuard::new(false), crate::test_tasks(), None);
     let direct = GateOutbound::direct(true);
     let profile = concord_config::load_str(
         "proxies:
@@ -133,7 +136,8 @@ proxy-groups: [{name: smart, type: smart, proxies: [first, DIRECT, last], url: '
 #[tokio::test]
 async fn a_node_asked_for_the_joined_networks_own_lookup_is_barred_from_the_network() {
     let table = ConnTable::new(Arc::new(NullSink), crate::test_tasks());
-    let tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
+    let tunnel =
+        Tunnel::with_udp_flows(table, LoopbackGuard::new(false), crate::test_tasks(), None);
     let profile = concord_config::load_str(
         "proxies: [{name: et, type: socks5, server: 192.0.2.3, port: 1080}]",
         &Default::default(),

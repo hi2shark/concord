@@ -77,7 +77,10 @@ impl DeviceImpl {
                     wintun_file,
                     name,
                     description,
-                    config.device_guid,
+                    // Concord: `name` is this attempt's.
+                    config
+                        .device_guid
+                        .or_else(|| config.device_guid_of.map(|guid_of| guid_of(name))),
                     ring_capacity,
                     delete_driver,
                     wintun_log,

@@ -80,12 +80,13 @@ impl Fixture {
                 0x10,
             )));
         }
-        let wired = Stack::start(
+        let wired = Stack::start_within(
             &StackConfig {
                 addrs,
                 mtu: mtu.into(),
                 gso: false,
             },
+            None,
             &Tasks::current(Default::default(), Default::default()),
         );
         let (mut send, mut recv) = (wired.send, wired.recv);

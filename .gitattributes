@@ -4,4 +4,4 @@ crates/config/tests/data/modules/* text eol=lf
 crates/group/data/public-suffix/* -text
 Cargo.lock text eol=lf
 schema/*.json text eol=lf
-vendor/** -text
+vendor/** -text whitespace=cr-at-eol

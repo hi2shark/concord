@@ -1,12 +1,9 @@
 //! Profiles keep the maps their aliases copy under keys of their own, such as `rule-anchor:` with
 //! `ip: &ip {...}` under it. mihomo ignores such keys once the aliases are expanded, so they are
-//! neither reported nor kept, whichever way the profile reaches the core: read on its own (`-t`,
-//! `config.read`, `profile.inspect`), as the base of an overlay the host built from it, or as
-//! the whole config a host wrote back after running a script over what `config.read` gave it.
+//! neither reported nor kept, whichever way the profile is read: on its own (`-t`, an apply) or
+//! for `profile.inspect`.
 
-use concord_config::{
-    LoadOptions, RawConfig, load_raw, merge_document, parse_raw, parse_raw_str, profile_base,
-};
+use concord_config::{LoadOptions, RawConfig, load_raw, parse_raw, profile_base};
 use serde_json::Value;
 
 /// The load's report carries the raw config's.
@@ -24,23 +21,9 @@ fn every_path(text: &str) -> Vec<(&'static str, Vec<String>, Value)> {
     let direct = parse_raw(text.as_bytes()).unwrap();
 
     let base = profile_base(text.as_bytes(), None).unwrap();
-    let mut overlay = base.config.as_object().cloned().unwrap();
-    overlay.remove("rule");
-    overlay.insert("rules".into(), Value::Array(Vec::new()));
-    let merged = merge_document(text.as_bytes(), &Value::Object(overlay).to_string(), None);
-    let applied = RawConfig::from_document(merged.unwrap()).unwrap();
-
-    let mut read = direct.to_json();
-    let read_map = read.as_object_mut().unwrap();
-    let rules = read_map.remove("rule").unwrap();
-    read_map.insert("rules".into(), rules);
-    let whole = parse_raw_str(&read.to_string()).unwrap();
-
     vec![
         ("profile", warned(&direct), direct.to_json()),
         ("inspect", Vec::new(), base.config),
-        ("overlay", warned(&applied), applied.to_json()),
-        ("script", warned(&whole), whole.to_json()),
     ]
 }
 
@@ -168,18 +151,6 @@ fn a_key_that_only_uses_a_template_is_unknown() {
         assert_eq!(warned, ["copy", "merged"], "{way}");
         assert!(config.get("base").is_none(), "{way}");
     }
-}
-
-#[test]
-fn an_overlay_written_as_yaml_keeps_its_templates_out() {
-    let profile = "proxies:\n  - {name: a, type: direct}\n";
-    let overlay = "rule-anchor:\n  domain: &domain {type: http, behavior: domain, interval: 86400}\n\
-                   rule-providers:\n  cn: {<<: *domain, url: 'https://x/cn.yaml'}\n";
-    let merged = merge_document(profile.as_bytes(), overlay, None).unwrap();
-    let raw = RawConfig::from_document(merged).unwrap();
-    assert_eq!(warned(&raw), Vec::<String>::new());
-    assert!(raw.to_json().get("rule-anchor").is_none());
-    assert_eq!(raw.to_json()["rule-providers"]["cn"]["behavior"], "domain");
 }
 
 #[test]

@@ -101,8 +101,8 @@ fn read_with(mode: u8, required: bool, bytes: &[u8], cuts: &[usize]) -> Option<R
     let (outcome, taken) = runtime.block_on(async {
         match mode & 3 {
             0 => {
-                let mode = CredentialPolicy::from_parts(auth, None).mode();
-                let read = crate::socks4::server_handshake(&mut client, mode).await;
+                let creds = CredentialPolicy::from_parts(auth, None);
+                let read = crate::socks4::server_handshake(&mut client, creds).await;
                 let outcome = read.map(|request| format!("{} {:?}", request.target, request.user));
                 (describe(outcome), client.sent.read())
             }

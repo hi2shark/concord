@@ -4,17 +4,18 @@ use concord_common::{BoxStream, Tasks};
 use http::{Method, Request, Uri};
 use rand::RngExt;
 
-use crate::h2io::{H2Body, Incoming, client_builder, h2_io_error, spawn_handshake};
+use crate::h2io::{H2Body, Incoming, client_builder_within, h2_io_error, spawn_handshake};
 
 #[derive(Clone, Debug, Default)]
 pub struct H2Options {
     pub hosts: Vec<String>,
     pub path: String,
+    pub windows: Option<concord_common::H2WindowLimit>,
 }
 
 /// Runs one PUT request over the given connection and exposes its bodies as the
-/// byte stream, as mihomo's vmess `h2` network does. The connection must already
-/// have negotiated `h2`; nothing here pools it.
+/// byte stream, as mihomo's vmess `h2` network does. HTTP/2 starts at the first byte, over
+/// TLS that negotiated `h2` or in the clear; nothing here pools the connection.
 pub(crate) async fn connect(
     io: BoxStream,
     opts: &H2Options,
@@ -49,7 +50,7 @@ pub(crate) async fn connect(
         .header("user-agent", "Go-http-client/2.0")
         .body(())
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
-    let builder = client_builder();
+    let builder = client_builder_within(opts.windows);
     let (sender, _) = spawn_handshake(&builder, io, tasks, None).await?;
     let mut sender = sender.ready().await.map_err(h2_io_error)?;
     let (response, send) = sender.send_request(request, false).map_err(h2_io_error)?;
@@ -93,6 +94,7 @@ mod tests {
         let opts = H2Options {
             hosts: vec!["a.example.com".into()],
             path: "/vm".into(),
+            windows: None,
         };
         let mut conn = connect(
             Box::new(client),

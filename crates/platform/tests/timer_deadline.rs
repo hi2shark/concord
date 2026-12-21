@@ -1,4 +1,4 @@
-//! The vendored tokio fires a timer once the clock reaches its deadline, and on Linux the vendored mio waits for
+//! The vendored tokio fires a timer once the clock reaches its deadline, and on Linux except OHOS the vendored mio waits for
 //! less than a millisecond, so a wait ends just after its deadline instead of on the millisecond after it.
 
 use std::time::Duration;
@@ -7,23 +7,23 @@ use std::time::Instant;
 
 const WAITS: usize = 400;
 /// Half the millisecond a driver that rounds deadlines up adds to every wait: such a driver cannot pass.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 const BOUND: Duration = Duration::from_micros(500);
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 const SUB_MS_WAIT: Duration = Duration::from_micros(100);
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 const SUB_MS_WAITS: usize = 400;
 /// `epoll_wait` rounds a 100 us wait up to 1 ms (>= 900 us overshoot on every timed wait).
 /// Running on `current_thread` avoids cross-thread `eventfd` wakeups so a reverted driver
 /// hits `epoll_wait(1)` on all 400 samples (`min >= 900 us`), while checking `min < 850 us`
 /// tolerates heavy VM scheduler contention on `epoll_pwait2`.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 const SUB_MS_MIN_BOUND: Duration = Duration::from_micros(850);
 /// Quiet Linux aarch64 VM baseline (10x400 sleeps): median 437-532 us, p90 1.09-1.17 ms;
 /// >50% headroom keeps quiet runs green while rejecting a +1 ms delivery delay (1.83/2.44 ms).
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 const MT_MEDIAN_BOUND: Duration = Duration::from_micros(900);
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 const MT_P90_BOUND: Duration = Duration::from_micros(1_800);
 
 fn waits() -> impl Iterator<Item = Duration> {
@@ -37,7 +37,7 @@ fn waits() -> impl Iterator<Item = Duration> {
     .take(WAITS)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 fn median(mut overshoot: Vec<Duration>) -> Duration {
     overshoot.sort();
     overshoot[overshoot.len() / 2]
@@ -80,7 +80,7 @@ fn a_tokio_sleep_never_ends_early_and_can_finish_sub_millisecond() {
         }
     });
     // Proves >= 1 sub-ms completion on Linux `current_thread`; multi-thread precision is checked below.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     {
         let single = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -111,7 +111,7 @@ fn a_tokio_sleep_never_ends_early_and_can_finish_sub_millisecond() {
 // the latency bound even when the timer driver is correct, so the normal test suite skips it.
 // On a quiet Linux host, run:
 // cargo test -p concord-platform --test timer_deadline a_multi_thread_tokio_sleep_delivers_near_its_deadline -- --ignored --exact
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 #[test]
 #[ignore = "requires an exclusive or quiet Linux host; checks multi-thread timer delivery precision"]
 fn a_multi_thread_tokio_sleep_delivers_near_its_deadline() {
@@ -147,7 +147,7 @@ fn a_multi_thread_tokio_sleep_delivers_near_its_deadline() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 #[test]
 fn a_timed_poll_waits_for_less_than_a_rounded_up_millisecond() {
     let mut poll = mio::Poll::new().unwrap();
@@ -166,4 +166,16 @@ fn a_timed_poll_waits_for_less_than_a_rounded_up_millisecond() {
         median < BOUND,
         "polls overshot their timeout by {median:?} at the median"
     );
+}
+
+#[cfg(target_env = "ohos")]
+#[test]
+fn a_timed_poll_returns_without_firing_early_on_ohos() {
+    let mut poll = mio::Poll::new().unwrap();
+    let mut events = mio::Events::with_capacity(1);
+    let wait = Duration::from_micros(100);
+    let start = Instant::now();
+    poll.poll(&mut events, Some(wait)).unwrap();
+    assert!(events.is_empty());
+    assert!(start.elapsed() >= wait);
 }

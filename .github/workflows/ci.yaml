@@ -71,7 +71,7 @@ jobs:
       # The workspace build turns these features on, so only a crate built alone goes without them.
       - name: Clippy crates without their optional features
         run: |
-          for crate in concord-common concord-mitm; do
+          for crate in concord-common concord-engine concord-mitm; do
             cargo clippy -p "$crate" --no-default-features --all-targets --locked -- -D warnings
           done
 
@@ -121,15 +121,12 @@ jobs:
       - name: Run tests
         run: cargo test --workspace --locked
 
-      - name: Test external UI feature
-        run: cargo test --locked -p concord-config -p concord-controller --features external-ui
-
       - name: Test logfmt feature
         run: cargo test --locked -p concord-desktop --bin concord --features logfmt
 
       - name: Test crates without their optional features
         run: |
-          for crate in concord-common concord-mitm; do
+          for crate in concord-common concord-engine concord-mitm; do
             cargo test -p "$crate" --no-default-features --locked
           done
 
@@ -252,7 +249,7 @@ jobs:
       # EasyTier is loaded from its own library, which is what keeps it out of the core's size.
       - name: Check that the core does not link EasyTier
         run: |
-          tree=$(cargo tree --locked -p concord-desktop -p concord-android -e normal,build --prefix none)
+          tree=$(cargo tree --locked -p concord-desktop -p concord-android -p concord-ios -e normal,build --prefix none)
           if grep -E '^easytier-(core|proto) ' <<<"$tree"; then
             exit 1
           fi

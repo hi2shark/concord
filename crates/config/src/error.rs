@@ -15,6 +15,8 @@ enum ErrorDetail {
 pub struct ConfigError {
     detail: ErrorDetail,
     pub line: Option<u32>,
+    /// The JSON Pointer of the value at fault, where the document it names has no lines.
+    pub path: Option<String>,
 }
 
 impl PartialEq for ConfigError {
@@ -30,6 +32,7 @@ impl ConfigError {
         ConfigError {
             detail: ErrorDetail::Message(message.into()),
             line: None,
+            path: None,
         }
     }
 
@@ -40,6 +43,7 @@ impl ConfigError {
                 source: Arc::new(source),
             },
             line: None,
+            path: None,
         }
     }
 
@@ -47,6 +51,7 @@ impl ConfigError {
         ConfigError {
             detail: ErrorDetail::Message(message.into()),
             line: Some(line),
+            path: None,
         }
     }
 
@@ -61,6 +66,11 @@ impl ConfigError {
         if self.line.is_none() {
             self.line = line;
         }
+        self
+    }
+
+    pub fn with_path(mut self, path: impl Into<String>) -> Self {
+        self.path.get_or_insert_with(|| path.into());
         self
     }
 

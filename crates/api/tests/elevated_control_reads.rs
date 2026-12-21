@@ -5,6 +5,15 @@ use concord_engine::{Engine, EngineConfig};
 use concord_platform::NativePlatform;
 use concord_proto::types::*;
 
+/// What a host asks before it imports a file: whether the profile it holds reads.
+fn preview(profile: &ProfileRef) -> ProfilePreviewParams {
+    ProfilePreviewParams {
+        compose: serde_json::json!({"source": {"path": profile.path}}),
+        sections: Vec::new(),
+        document: true,
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn elevated_uninit_embedded_control_fails_closed_while_standalone_reads_outside() {
     let dir = tempfile::tempdir().unwrap();
@@ -19,7 +28,7 @@ async fn elevated_uninit_embedded_control_fails_closed_while_standalone_reads_ou
     let bus = EventBus::new();
     let engine = Engine::new(EngineConfig {
         sink: bus.clone(),
-        android: false,
+        host: concord_engine::HostProfile::native(),
         platform: Arc::new(NativePlatform::new()),
     });
     let embedded = Control::new(
@@ -53,14 +62,8 @@ async fn elevated_uninit_embedded_control_fails_closed_while_standalone_reads_ou
         "uninitialized elevated embedded Control must reject config.decrypt"
     );
     assert!(
-        embedded
-            .config_read(ConfigReadParams {
-                profile: pref.clone(),
-                output: Output::Inline { inline: true },
-            })
-            .await
-            .is_err(),
-        "uninitialized elevated embedded Control must reject config.read"
+        embedded.profile_preview(preview(&pref)).await.is_err(),
+        "uninitialized elevated embedded Control must reject profile.preview"
     );
     embedded.shutdown().await;
 
@@ -71,7 +74,7 @@ async fn elevated_uninit_embedded_control_fails_closed_while_standalone_reads_ou
         let bus = EventBus::new();
         let engine = Engine::new(EngineConfig {
             sink: bus.clone(),
-            android: false,
+            host: concord_engine::HostProfile::native(),
             platform: Arc::new(NativePlatform::new()),
         });
         let win_embedded = Control::new(engine, bus, ControlOptions::default());
@@ -94,7 +97,7 @@ async fn elevated_uninit_embedded_control_fails_closed_while_standalone_reads_ou
     let bus = EventBus::new();
     let engine = Engine::new(EngineConfig {
         sink: bus.clone(),
-        android: false,
+        host: concord_engine::HostProfile::native(),
         platform: Arc::new(NativePlatform::new()),
     });
     let standalone = Control::new(
@@ -142,7 +145,7 @@ async fn elevated_windows_standalone_init_uses_unprivileged_home_while_embedded_
     let bus = EventBus::new();
     let engine = Engine::new(EngineConfig {
         sink: bus.clone(),
-        android: false,
+        host: concord_engine::HostProfile::native(),
         platform: Arc::new(NativePlatform::new()),
     });
     let standalone = Control::new(
@@ -184,7 +187,7 @@ async fn elevated_windows_standalone_init_uses_unprivileged_home_while_embedded_
     let bus = EventBus::new();
     let engine = Engine::new(EngineConfig {
         sink: bus.clone(),
-        android: false,
+        host: concord_engine::HostProfile::native(),
         platform: Arc::new(NativePlatform::new()),
     });
     let embedded = Control::new(engine.clone(), bus, ControlOptions::default());
@@ -225,14 +228,13 @@ async fn elevated_control_rpcs_reject_outside_home_hard_links_and_symlink_parent
     use concord_common::Origin;
     use concord_platform::HomeDir;
     use concord_proto::ErrorData;
-    use serde_json::json;
 
     let dir = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
     let bus = EventBus::new();
     let engine = Engine::new(EngineConfig {
         sink: bus.clone(),
-        android: false,
+        host: concord_engine::HostProfile::native(),
         platform: Arc::new(NativePlatform::new()),
     });
     let meta = std::fs::metadata(dir.path()).unwrap();
@@ -314,10 +316,7 @@ async fn elevated_control_rpcs_reject_outside_home_hard_links_and_symlink_parent
     );
     assert!(
         control
-            .config_read(ConfigReadParams {
-                profile: pref(&ok_yaml),
-                output: Output::Inline { inline: true },
-            })
+            .profile_preview(preview(&pref(&ok_yaml)))
             .await
             .is_ok()
     );
@@ -325,24 +324,6 @@ async fn elevated_control_rpcs_reject_outside_home_hard_links_and_symlink_parent
         control
             .profile_inspect(ProfileParams {
                 profile: pref(&ok_yaml)
-            })
-            .await
-            .is_ok()
-    );
-    assert!(
-        control
-            .profile_outbounds(ProfileParams {
-                profile: pref(&ok_yaml)
-            })
-            .await
-            .is_ok()
-    );
-    assert!(
-        control
-            .profile_build(ProfileBuildParams {
-                profile: pref(&ok_yaml),
-                overlay: json!({}),
-                output: Output::Inline { inline: true },
             })
             .await
             .is_ok()
@@ -395,34 +376,10 @@ async fn elevated_control_rpcs_reject_outside_home_hard_links_and_symlink_parent
             "config.decrypt must reject {}",
             bad.display()
         );
-        assert!(
-            control
-                .config_read(ConfigReadParams {
-                    profile: pref(bad),
-                    output: Output::Inline { inline: true },
-                })
-                .await
-                .is_err()
-        );
+        assert!(control.profile_preview(preview(&pref(bad))).await.is_err());
         assert!(
             control
                 .profile_inspect(ProfileParams { profile: pref(bad) })
-                .await
-                .is_err()
-        );
-        assert!(
-            control
-                .profile_outbounds(ProfileParams { profile: pref(bad) })
-                .await
-                .is_err()
-        );
-        assert!(
-            control
-                .profile_build(ProfileBuildParams {
-                    profile: pref(bad),
-                    overlay: json!({}),
-                    output: Output::Inline { inline: true },
-                })
                 .await
                 .is_err()
         );

@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use concord_common::CoreOptions;
+use concord_common::Origin;
 use concord_common::mesh::InboundPorts;
-use concord_common::{Origin, sync::lock};
 
 use super::super::tests::{quiet_config, setup_request};
 use super::super::{Engine, ProfileSource, SetupRequest};
@@ -67,10 +67,14 @@ impl Rig {
     }
 }
 
+/// A controller at `address`, as a host asks for one and as a core's own profile names one.
 fn controller_at(address: &str) -> PeerAdmission {
-    let address = address.to_owned();
+    let host_controller = crate::accepted::ControllerPatch {
+        address: Some(address.to_owned()),
+        ..Default::default()
+    };
     PeerAdmission {
-        controller: Box::new(move |_| address),
+        host_controller,
         ..PeerAdmission::default()
     }
 }
@@ -137,28 +141,6 @@ async fn a_hosts_core_warns_about_a_profile_table_and_does_not_read_it() {
         .iter()
         .any(|warning| warning.path() == "mesh.tailscale.inbound");
     assert!(warned);
-    assert_eq!(rig.committed().await, Some(ports(&[], &[])));
-    rig.engine.shutdown().await;
-}
-
-#[tokio::test]
-async fn an_overlay_cannot_add_ports_to_a_hosts_core() {
-    let rig = Rig::new(false).await;
-    let path = rig.home.path().join("sub.yaml");
-    std::fs::write(&path, with_table("{tcp: [22]}", "")).unwrap();
-    let ticket = rig.engine.life_ticket().unwrap();
-    let request = SetupRequest {
-        source: ProfileSource::Merged {
-            path: path.to_str().unwrap().to_owned(),
-            overlay: r#"{"mesh":{"tailscale":{"enable":true,"ephemeral":true,"inbound":{"tcp":[2222]}}}}"#
-                .to_owned(),
-        },
-        ..setup_request()
-    };
-    rig.engine
-        .setup_with(ticket, Origin::Host, request, None, None)
-        .await
-        .unwrap();
     assert_eq!(rig.committed().await, Some(ports(&[], &[])));
     rig.engine.shutdown().await;
 }
@@ -252,24 +234,5 @@ async fn no_controller_holds_no_port() {
         ..controller_at("")
     };
     rig.apply(JOINED, admission).await.unwrap();
-    rig.engine.shutdown().await;
-}
-
-#[tokio::test]
-async fn the_controller_is_asked_about_the_config_that_will_be_in_force() {
-    let rig = Rig::new(true).await;
-    let seen = Arc::new(std::sync::Mutex::new(String::new()));
-    let record = seen.clone();
-    let admission = PeerAdmission {
-        controller: Box::new(move |general| {
-            lock(&record).clone_from(&general.external_controller);
-            String::new()
-        }),
-        ..PeerAdmission::default()
-    };
-    rig.apply("external-controller: 127.0.0.1:19091\n", admission)
-        .await
-        .unwrap();
-    assert_eq!(*lock(&seen), "127.0.0.1:19091");
     rig.engine.shutdown().await;
 }

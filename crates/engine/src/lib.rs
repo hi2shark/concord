@@ -1,11 +1,14 @@
 //! Composition root: lifecycle, apply, and the state that outlives a config.
 
+mod accepted;
 mod apply;
+pub mod compose;
 mod dns_server;
 mod engine;
 mod error;
 mod fake_ip_store;
 mod faults;
+mod host;
 mod inbounds;
 mod lan;
 #[cfg_attr(
@@ -35,22 +38,26 @@ pub use concord_group::{
     DelayRecord, DelayTarget, GroupView, HealthSnapshot, NodeStateView, NodeView, ProxyView,
     ProxyViews, SelectError, StatusRanges, UrlHealth,
 };
+pub use concord_platform::file_server::ServedDir;
 pub use concord_platform::{CallerScope, HomeDir};
 pub use engine::ListedProxyProvider;
 pub use engine::is_geox_key;
 pub use engine::{
-    Engine, EngineConfig, LifeTicket, MitmService, OnCommitted, Outcome, PeerAdmission,
-    ProfileFile, ProfileSource, Providers, SetupRequest, TunPatch, UpdateRequest,
+    ControllerPatch, Engine, EngineConfig, GeneralPatch, Installed, Legacy, LifeTicket,
+    MitmService, OnCommitted, Outcome, PeerAdmission, ProfileFile, ProfileSource, Providers,
+    SavedController, SelectFailure, SetupRequest, StartedFrom, TunPatch, UpdateRequest,
 };
-pub use error::Failure;
+pub use error::{Failure, Rejection};
 pub use faults::{Service, ServiceFault};
+pub use host::{
+    EventCapacities, H2WindowLimit, HostProfile, MemoryBudget, Platform, QuicWindowLimit,
+    ResourceProfile, TcpBufferCeilings, TunOwner,
+};
 pub use oom::WatchdogConfig;
 pub use probe::{OutboundIpResult, ServiceItem};
-pub use route::RouteCounters;
+pub use route::{RouteCounters, RouteWatch};
 pub use tun::TunStartError;
 #[cfg(unix)]
 pub use tun::{InheritedTun, InheritedTunError};
 pub use usage::{UsageBatch, UsageEntry, UsageMeasure};
 pub use views::*;
-
-pub use concord_tunnel::ExplainFlow;

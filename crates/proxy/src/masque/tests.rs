@@ -31,12 +31,13 @@ use crate::stack::{Stack, StackConfig, Wired};
 use crate::testing::test_env;
 
 fn stack() -> Wired {
-    let wired = Stack::start(
+    let wired = Stack::start_within(
         &StackConfig {
             addrs: vec!["10.8.0.1".parse().unwrap(), "fd08::1".parse().unwrap()],
             mtu: 9000,
             gso: false,
         },
+        None,
         &crate::testing::test_tasks(),
     );
     wired.stack.serve_tcp_echo(7);
@@ -395,4 +396,22 @@ async fn masque_h2_honors_an_inner_mtu_larger_than_the_packet_pool_default() {
         .unwrap()
         .unwrap();
     assert_eq!(received.as_slice(), data);
+}
+
+#[tokio::test]
+async fn the_hosts_tcp_buffer_ceilings_reach_the_stack() {
+    let ceilings = Some(crate::stack::TcpBufferCeilings {
+        receive: std::num::NonZeroU32::new(300_000).unwrap(),
+        send: std::num::NonZeroU32::new(200_000).unwrap(),
+    });
+    let server = fixture::h3_server(false, 200).await;
+    let def = definition(&server, "", json!({}));
+    let concord_config::proxy::ProxyKind::Masque(opts) = &def.kind else {
+        unreachable!()
+    };
+    let mut ctx = BuildCtx::new(TrustStore::new(b"", vec![]), crate::testing::test_tasks());
+    ctx.tcp_buffers = ceilings;
+    let egress = crate::node::Egress::new(&def.name, &def.common);
+    let config = super::config::Config::new(opts, egress, &ctx).unwrap();
+    assert_eq!(config.tcp_buffers, ceilings);
 }

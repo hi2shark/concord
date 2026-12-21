@@ -53,7 +53,7 @@ impl Rig {
 
     async fn host_apply(&self, controller: Option<String>, tcp: Vec<i64>) -> Result<(), String> {
         std::fs::write(self.home.path().join("config.yaml"), JOINED).unwrap();
-        let params = ConfigApplyParams {
+        let setup = ApplySetup {
             host: controller.map(|address| HostSettings {
                 external_controller: Some(address),
                 ..HostSettings::default()
@@ -62,8 +62,9 @@ impl Rig {
                 tcp,
                 udp: Vec::new(),
             }),
-            ..ConfigApplyParams::default()
+            ..ApplySetup::default()
         };
+        let params = whole_with(self.home.path(), setup);
         let applied = self.control.config_apply_as(Origin::Host, params).await;
         applied.map(drop).map_err(|err| format!("{err:?}"))
     }
@@ -173,16 +174,106 @@ async fn a_hosts_apply_that_turns_the_controller_off_may_list_its_port() {
 async fn a_hosts_table_is_refused_whole_before_anything_is_applied() {
     let rig = Rig::new(false).await;
     for tcp in [vec![0], vec![22, 22], vec![22, 1], vec![70000]] {
-        let params = ConfigApplyParams {
+        let setup = ApplySetup {
             tailscale_inbound: Some(TailscaleInbound {
                 tcp: tcp.clone(),
                 udp: Vec::new(),
             }),
-            ..ConfigApplyParams::default()
+            ..ApplySetup::default()
         };
+        let params = whole_with(rig.home.path(), setup);
         let err = rig.control.config_apply_as(Origin::Host, params).await;
         let text = err.unwrap_err().message;
         assert!(text.contains("tailscaleInbound.tcp"), "{tcp:?}: {text}");
     }
+    rig.control.shutdown().await;
+}
+
+impl Rig {
+    async fn patch(&self, patch: serde_json::Value) -> Result<(), String> {
+        let patch: ConfigPatchParams = serde_json::from_value(patch).unwrap();
+        let patched = self.control.config_patch(patch).await;
+        patched.map(drop).map_err(|err| format!("{err:?}"))
+    }
+
+    async fn mixed_port(&self) -> u16 {
+        let general = self.control.config_general(Empty {}).await.unwrap();
+        general.mixed_port
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hosts_patch_is_checked_against_the_ports_peers_reach() {
+    let rig = Rig::new(false).await;
+    rig.host_apply(None, vec![rig.port.into()]).await.unwrap();
+    let header = rig.home.path().join("accepted.json");
+    let saved = std::fs::read(&header).unwrap();
+    let before = rig.mixed_port().await;
+
+    let onto_listed = rig.patch(serde_json::json!({"mixedPort": rig.port})).await;
+    let text = onto_listed.unwrap_err();
+    assert!(text.contains("tailscale inbound tcp port"), "{text}");
+    refused(
+        rig.patch(serde_json::json!({"externalController": rig.address()}))
+            .await,
+    );
+    assert_eq!(rig.mixed_port().await, before);
+    assert_eq!(rig.controller(), "");
+    assert_eq!(
+        std::fs::read(&header).unwrap(),
+        saved,
+        "a refused patch saves nothing"
+    );
+
+    let elsewhere = port_to_bind_later();
+    rig.patch(serde_json::json!({"mixedPort": elsewhere}))
+        .await
+        .unwrap();
+    assert_eq!(rig.mixed_port().await, elsewhere);
+    rig.control.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_patch_of_a_profile_the_core_owns_is_checked_against_its_listed_ports() {
+    let rig = Rig::new(true).await;
+    rig.load(&listing(rig.port)).await.unwrap();
+    let before = rig.mixed_port().await;
+    let onto_listed = rig.patch(serde_json::json!({"mixedPort": rig.port})).await;
+    let text = onto_listed.unwrap_err();
+    assert!(text.contains("tailscale inbound tcp port"), "{text}");
+    assert_eq!(rig.mixed_port().await, before);
+    rig.control.shutdown().await;
+}
+
+impl Rig {
+    /// The core a host starts again on this home, replaying the saved apply without credentials.
+    async fn replayed(self) -> Self {
+        self.control.shutdown().await;
+        let control = control_with(ControlOptions::default());
+        init(&control, self.home.path()).await;
+        let source = ApplySource::Replay(ReplaySource::default());
+        control
+            .config_apply_as(Origin::Host, ConfigApplyParams { source })
+            .await
+            .unwrap();
+        Rig { control, ..self }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_controller_replayed_without_its_secret_holds_no_port() {
+    let rig = Rig::new(false).await;
+    rig.host_apply(Some(rig.address()), Vec::new())
+        .await
+        .unwrap();
+    let rig = rig.replayed().await;
+    assert_eq!(rig.controller(), "");
+    rig.host_apply(None, vec![rig.port.into()]).await.unwrap();
+    assert_eq!(rig.controller(), "");
+    let in_force = rig.control.engine.peer_ports_in_force().await.unwrap();
+    assert!(!in_force.is_empty(), "{in_force:?}");
+    rig.patch(serde_json::json!({"mode": "global"}))
+        .await
+        .unwrap();
     rig.control.shutdown().await;
 }

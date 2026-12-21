@@ -83,13 +83,23 @@ Size every run to the change; no review round runs the full gate.
 - Before each review round, run `cargo fmt --check`, then clippy and `cargo test` with `-p` for every changed crate,
   every crate that depends on one, and `xtask`, whose source checks hold every change. Add each `cargo xtask` check the
   change touches: `schema --check` for config or the API, `check-layers` and `cargo deny check` for a `Cargo.toml`.
-  A crate with default features (the loop in The Full Gate lists them) also runs both with `--no-default-features`:
-  the workspace build turns those features on, so only a crate built alone shows what they gate.
+  Every round also runs `cargo xtask check-commits <base>..HEAD` and `cargo xtask check-comments <base>...HEAD`; the
+  latter diffs `dev...HEAD` when given no range (`rules.md`, Comments And Docs).
+  A changed crate with default features also runs both with `--no-default-features`: the workspace build turns
+  those features on, so only a crate built alone shows what they gate. xtask's `default_features` test holds this
+  loop to the members that have them:
+
+  ```sh
+  for crate in concord-common concord-engine concord-mitm; do
+    cargo clippy -p "$crate" --no-default-features --all-targets -- -D warnings
+    cargo test -p "$crate" --no-default-features
+  done
+  ```
 - No review round runs the full gate, the last one included, not even for a change to a shared base: the root
   `Cargo.toml` and `Cargo.lock`, `rust-toolchain.toml`, `vendor/`, `crates/common`, `crates/platform` and
   `crates/test-support`. Most of the workspace depends on those three crates, so `-p` names it anyway.
-- The full gate guards `main`, not `dev`. The maintainer runs it on `dev`'s head from time to time and on the
-  commit `main` is about to take, and a failure is repaired by a further change.
+- The full gate guards `nowhere`: CI runs it on every push to `nowhere`, on every pull request and by hand, and a
+  failure is repaired by a further change.
 - Run a test that only runs on another platform (a `cfg(target_os = ...)` test, the Windows tests) on a machine of
   that platform; on the host, run only that platform's clippy.
 - When a Linux container or VM gets the tree as an archive made on macOS, create it with `COPYFILE_DISABLE=1 tar` and
@@ -98,57 +108,22 @@ Size every run to the change; no review round runs the full gate.
 
 ## The Full Gate
 
-`main` takes a commit only when these pass; Test Scope says what a review round runs. `.github/workflows/ci.yaml` runs
-all of it on Linux with `--locked`, split into parallel jobs, and fails if they changed a tracked file (the vendor job
-also if they left an untracked file anywhere, or any file under `vendor/`, ignored ones included). Its Linux test job
-also runs `concord-tun`'s `teardown` and `addresses` tests and `concord-engine`'s `engine::tun_tests` that adopt a
-TUN interface, which need root, with `--ignored --test-threads=1` in a
-network namespace of their own (`sudo unshare -n` as cargo's runner), and the same way `concord-tun`'s `kernel_peer`
-and `concord-proxy`'s `stack_kernel_peer` tests: a kernel TCP socket against the TUN stack (the kernel opens) and the
-tunnel stack (the stack opens) through a TUN interface, with lost handshake segments, netem on both directions (loss, reordering,
-duplication, delay, MTUs of 1280 and 576), closes from either end and resets. They need `tc`, `ss` and the `ifb` and
-`sch_netem` modules (`.github/actions/netem`). It also runs clippy and the tests on macOS, clippy
-for the three Android ABIs FlClash ships and for Windows, the arm64-v8a
-release `libconcord.so` against its size budget, and the interop tests whose peers are fetched releases: mihomo's and
-sing-box's clients against Concord's servers among them. Its jobs install the Go go.mod names
-(`.github/actions/go`), and its desktop and Android release builds require the Tailscale library. Run the clippy of
-every platform whose code the change touches.
-
-```sh
-cargo fmt --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-for crate in concord-common concord-mitm; do  # every member with default features
-  cargo clippy -p "$crate" --no-default-features --all-targets -- -D warnings
-  cargo test -p "$crate" --no-default-features
-done
-cargo xtask check-layers
-cargo xtask schema --check
-cargo xtask check-go                                     # crates/tsnet/go; skipped where go is missing
-cargo xtask test-h2                                      # vendor/h2 unit/doc + vendor/h2-tests (stock & split)
-cargo xtask test-vendor                                  # lib tests of vendored tokio, quinn-proto, h3, gotatun, mio, cpufeatures
-cargo deny check
-cargo xtask check-vendor-advisories                      # advisories with the patched crates as crates.io releases
-cargo check --locked --manifest-path fuzz/Cargo.toml
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
-cargo xtask check-commits dev..HEAD                      # rules.md, Commits
-cargo build --release -p concord-desktop
-cargo xtask check-size target/release/concord <bytes>   # CI's CORE_MAX_BYTES
-```
-
-`ci.yaml` runs the full Linux suite and the other platform checks on every change. Its `linux-musl` job builds
-`concord-desktop` with jemalloc for x86_64 and arm64 inside Alpine, verifies that the binaries have no dynamic
-dependencies, and checks that they execute. `release.yaml` publishes the same two static musl targets with
-jemalloc from version tags. `audit.yaml` checks dependency and vendored-crate advisories weekly, on a lockfile
-change, and by hand.
+`nowhere` takes a commit only when the jobs of `.github/workflows/ci.yaml` pass; Test Scope says what a review round
+runs. Those jobs are the gate's command list: each runs with `--locked` and fails if it changed a tracked file, and
+`cargo xtask <command>` runs locally what a job runs as `cargo run --locked -p xtask -- <command>`. The weekly
+workflow beside it runs what is too noisy for every change, and it can be started by hand. The `linux-musl` job builds
+`concord-desktop` with jemalloc and logfmt for x86_64 and arm64 inside Alpine, verifies that the binaries have no
+dynamic dependencies, and checks that they execute. `release.yaml` publishes the same two static musl targets from
+`v<upstream>-<nowhere>[.<rebuild>]` tags. `audit.yaml` checks dependency and vendored-crate advisories weekly, on a
+lockfile change, and by hand. Run the clippy of every platform whose code the change touches.
 
 - `cargo test --workspace` also runs xtask's source checks: `stream_policy` holds every `Stream` wrapper to its
   declared capability policy (`rules.md`, Layering And Ownership); `vendor_patches` holds `vendor/` to the files
   `vendor/PATCHES.md` lists, by the hashes in `vendor/UPSTREAM.sha256`; `reference_choices` holds each choice in
   `reference-choices.md` and the files it links to its Entry Shape; `unsafe_policy` holds `allow(unsafe_code)` to the crates and files
   `rules.md` names and every member to `[lints] workspace = true`; `doc_paths` holds every repository path the docs
-  name in backticks to a file or line that exists; `ratchets` holds file and function sizes and `Result<_, String>`
-  counts to `xtask/ratchets.txt`; `fuzz_lock` holds `fuzz/Cargo.lock`, which only a `--locked` command checks, to the
+  name in backticks to a file or line that exists; `ratchets` holds file and function sizes and each crate's counts
+  of `Result<_, String>` and of code compiled only for tests to `xtask/ratchets.txt`; `fuzz_lock` holds `fuzz/Cargo.lock`, which only a `--locked` command checks, to the
   manifests of the crates the fuzz targets link.
   `tunables` holds every numeric or `Duration` `const` and `static` to a row with its basis in
   `.agents/reference-choices/tunables/`, a wire or format line in `.agents/reference-choices/wire.md`, or `xtask/tunables.txt` (`rules.md`, Tunables); after adding or changing
@@ -283,3 +258,11 @@ Run nothing else on the machine while a bench measures, and a full run only on a
 - Errors that name a symbol the source plainly has (stale metadata after parallel edits in one target): confirm the
   tree is clean, `find crates -name '*.rs' -exec touch {} +`, and rebuild. `cargo clean -p` on one crate is not enough.
   Any test or bench result taken in that state is rerun.
+
+### Preparing A Release
+
+Use a clean checkout of the public `nowhere` branch and rehearse in a separate clone with its own tags. A release tag
+is `v<upstream>-<nowhere>[.<rebuild>]`, where both versions are numeric triplets and the optional rebuild is a positive
+integer. The workflow validates that shape before building and again before publishing, and passes the resolved version
+to the musl build as its build version. A tag push publishes after all builds and checksums pass; manual dispatch only
+builds. Run `actionlint .github/workflows/release.yaml` to check the workflow.

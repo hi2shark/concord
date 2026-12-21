@@ -374,6 +374,7 @@ async fn a_link_change_replaces_a_running_node_with_the_same_id() {
     };
     let state = home.confine_profile_subdir("et").unwrap();
     let runs = super::lifecycle::Runs::new(super::lifecycle::Spec {
+        buffers: None,
         egress: crate::node::Egress::new(&def.name, &def.common),
         underlay: ctx.underlay.clone(),
         toml: render(opts, "solo"),
@@ -737,6 +738,7 @@ mod behind_a_proxy {
             Notifier::detached(),
             reach(&Arc::default()),
             DEFAULT_MTU,
+            Default::default(),
             None,
             &tracked.tasks,
         );
@@ -776,6 +778,7 @@ mod behind_a_proxy {
             Notifier::detached(),
             reach(&front),
             DEFAULT_MTU,
+            Default::default(),
             None,
             &tracked.tasks,
         );
@@ -794,4 +797,26 @@ mod behind_a_proxy {
         assert!(matches!(read, Ok(0) | Err(_)));
         assert_eq!(handles.connected(handle), Io::Closed);
     }
+}
+
+#[tokio::test]
+async fn the_hosts_tcp_buffer_ceilings_reach_the_stack() {
+    let ceilings = Some(crate::stack::TcpBufferCeilings {
+        receive: std::num::NonZeroU32::new(300_000).unwrap(),
+        send: std::num::NonZeroU32::new(200_000).unwrap(),
+    });
+    let def = node_def(json!({}));
+    let ProxyKind::EasyTier(opts) = &def.kind else {
+        panic!("not an easytier node");
+    };
+    let mut ctx = crate::ctx::BuildCtx::new(
+        concord_tls::TrustStore::new(b"", vec![]),
+        crate::testing::test_tasks(),
+    );
+    ctx.tcp_buffers = ceilings;
+    let egress = crate::node::Egress::new(&def.name, &def.common);
+    assert_eq!(
+        super::spec(opts, "solo", egress, None, &ctx).buffers,
+        ceilings
+    );
 }

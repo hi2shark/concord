@@ -216,11 +216,6 @@ impl NodeHealth {
         }
     }
 
-    #[cfg(test)]
-    pub fn median_delay_for(&self, url: &TestUrl) -> Option<u16> {
-        Some(self.delays_for(url)?.median)
-    }
-
     pub(crate) fn delays_for(&self, url: &TestUrl) -> Option<Delays> {
         let inner = self.lock();
         let state = inner.extra.get(url)?;

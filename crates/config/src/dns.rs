@@ -317,8 +317,7 @@ pub fn parse_upstreams(
             notes.push(Ignored {
                 kind: Kind::Warn(Cause::DnsUpstreamSkipped),
                 key: format!("{what}[{index}]"),
-                // Not the entry: it may carry credentials.
-                why: why.to_string(),
+                why: format!("{server}: {why}"),
             });
             continue;
         }
@@ -658,39 +657,12 @@ impl DnsConfig {
     }
 
     /// With `ipv6` off mihomo drops `fake-ip-range6` before reading it (`parseIPV6`). A number
-    /// out of range takes its default, returned as a note. `append-system`, a key a host sets
-    /// for its user, puts `system://` last in `nameserver`, as the modules left it.
+    /// out of range takes its default, returned as a note.
     pub fn read(map: &Map, ipv6: bool) -> Result<(DnsConfig, Vec<Ignored>)> {
         DnsFields::decode(map, true)
             .map_err(|err| err.within("dns"))?
             .build(ipv6)
     }
-
-    pub fn upstream_proxy_names(&self) -> impl Iterator<Item = &str> {
-        let direct = [
-            &self.nameserver,
-            &self.fallback,
-            &self.default_nameserver,
-            &self.proxy_server_nameserver,
-            &self.direct_nameserver,
-        ];
-        let lists = direct.into_iter().flatten();
-        let policies = self
-            .nameserver_policy
-            .iter()
-            .chain(&self.proxy_server_nameserver_policy)
-            .flat_map(|entry| entry.servers.iter());
-        lists.chain(policies).filter_map(|up| up.proxy.as_deref())
-    }
-}
-
-/// `servers` with `system://` last when `append` and it names no system resolver yet.
-fn with_system(mut servers: Vec<String>, append: bool) -> Vec<String> {
-    let system = |server: &String| matches!(server.trim(), "system" | "system://");
-    if append && !servers.iter().any(system) {
-        servers.push("system://".to_string());
-    }
-    servers
 }
 
 #[cfg(test)]
@@ -698,6 +670,25 @@ mod tests {
     use super::*;
     use crate::keys::dns_defaults;
     use serde_json::json;
+
+    impl DnsConfig {
+        pub(crate) fn upstream_proxy_names(&self) -> impl Iterator<Item = &str> {
+            let direct = [
+                &self.nameserver,
+                &self.fallback,
+                &self.default_nameserver,
+                &self.proxy_server_nameserver,
+                &self.direct_nameserver,
+            ];
+            let lists = direct.into_iter().flatten();
+            let policies = self
+                .nameserver_policy
+                .iter()
+                .chain(&self.proxy_server_nameserver_policy)
+                .flat_map(|entry| entry.servers.iter());
+            lists.chain(policies).filter_map(|up| up.proxy.as_deref())
+        }
+    }
 
     fn dns_with(patch: serde_json::Value) -> Result<DnsConfig> {
         let mut map = dns_defaults();

@@ -60,7 +60,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 rquickjs = { workspace = true, optional = true }
 
-[target.'cfg(target_os = "android")'.dependencies]
+[target.'cfg(any(target_os = "android", target_env = "ohos"))'.dependencies]
 rquickjs = { workspace = true, optional = true, features = ["bindgen"] }
 
 [dev-dependencies]

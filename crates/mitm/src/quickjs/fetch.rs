@@ -65,8 +65,9 @@ fn origin(url: &Url) -> Option<RedirectOrigin> {
     Some(RedirectOrigin::new(url.scheme(), host, port))
 }
 
-// The errors of a request name no URL: it may carry credentials.
-const UNFIT: &str = "not an http or https URL";
+fn unfit(url: &Url) -> String {
+    format!("{:?} is not an http or https URL", url.as_str())
+}
 
 impl Client {
     pub async fn fetch(&self, request: Fetch) -> Result<Fetched, String> {
@@ -80,9 +81,10 @@ impl Client {
     async fn follow(&self, request: Fetch) -> Result<Fetched, String> {
         let mut method =
             Method::from_bytes(request.method.as_bytes()).map_err(|err| err.to_string())?;
-        let mut url = Url::parse(&request.url).map_err(|err| format!("invalid URL: {err}"))?;
+        let mut url =
+            Url::parse(&request.url).map_err(|err| format!("{:?}: {err}", request.url))?;
         let mut body = request.body.clone();
-        let mut from = origin(&url).ok_or(UNFIT)?;
+        let mut from = origin(&url).ok_or_else(|| unfit(&url))?;
         let mut headers = request.headers.clone();
         let mut redirects = 0;
         loop {
@@ -104,7 +106,7 @@ impl Client {
             redirects += 1;
             let next = url
                 .join(&location)
-                .map_err(|err| format!("invalid redirect location: {err}"))?;
+                .map_err(|err| format!("{location:?}: {err}"))?;
             let to_get = match fetched.status {
                 301 | 302 => method == Method::POST,
                 303 => method != Method::GET && method != Method::HEAD,
@@ -115,7 +117,7 @@ impl Client {
                 body = None;
                 headers.retain(|(name, _)| !name.starts_with("Content-"));
             }
-            let to = origin(&next).ok_or(UNFIT)?;
+            let to = origin(&next).ok_or_else(|| unfit(&next))?;
             strip_cross_origin(&mut headers, &from, &to);
             (from, url) = (to, next);
         }
@@ -129,7 +131,7 @@ impl Client {
         body: Option<&[u8]>,
         insecure: bool,
     ) -> Result<Fetched, String> {
-        let (tls, host, port) = endpoint(url).ok_or(UNFIT)?;
+        let (tls, host, port) = endpoint(url).ok_or_else(|| unfit(url))?;
         let stream = self
             .dial
             .dial(host, port)

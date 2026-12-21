@@ -199,6 +199,9 @@ fn build_command(
         .args(["-p", &format!("concord-{package}")])
         .arg("--message-format=json-render-diagnostics")
         .envs(changes.iter().map(|(name, value)| (name, value)));
+    if target.ends_with("-linux-musl") {
+        cargo.args(["--features", "jemalloc"]);
+    }
     cargo
 }
 

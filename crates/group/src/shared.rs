@@ -26,11 +26,6 @@ impl NetworkEpoch {
         *lock(&self.0)
     }
 
-    #[cfg(test)]
-    pub fn is_held(&self) -> bool {
-        self.0.try_lock().is_err()
-    }
-
     /// `reset` runs before anything can publish on the new epoch.
     pub fn advance<T>(&self, reset: impl FnOnce() -> T) -> T {
         let mut epoch = lock(&self.0);
@@ -62,6 +57,7 @@ pub(crate) struct Shared {
     pub network: NetworkEpoch,
     loop_reports: Mutex<HashMap<Arc<str>, Instant>>,
     pub missing_reported: AtomicBool,
+    pub etag_support: bool,
 }
 
 impl Shared {
@@ -83,6 +79,7 @@ impl Shared {
             network: NetworkEpoch::default(),
             loop_reports: Mutex::new(HashMap::new()),
             missing_reported: AtomicBool::new(false),
+            etag_support: deps.etag_support,
         })
     }
 
@@ -127,12 +124,17 @@ impl Shared {
 mod tests {
     use super::NetworkEpoch;
 
+    impl NetworkEpoch {
+        pub(crate) fn is_held(&self) -> bool {
+            self.0.try_lock().is_err()
+        }
+    }
+
     #[test]
     fn the_epoch_cannot_move_during_a_publication_or_be_read_during_a_reset() {
         let network = NetworkEpoch::default();
-        let held = |network: &NetworkEpoch| network.0.try_lock().is_err();
-        assert_eq!(network.publish_on(0, || held(&network)), Some(true));
-        assert!(network.advance(|| held(&network)));
+        assert_eq!(network.publish_on(0, || network.is_held()), Some(true));
+        assert!(network.advance(|| network.is_held()));
         assert_eq!(network.publish_on(0, || ()), None);
     }
 }

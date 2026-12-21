@@ -5,7 +5,7 @@ use crate::callback::{Callback, Deliver, Release};
 use crate::dart::{self, DartPort};
 use crate::hub::{hub, notice};
 
-fn guarded<T: Default>(run: impl FnOnce() -> T + UnwindSafe) -> T {
+pub(crate) fn guarded<T: Default>(run: impl FnOnce() -> T + UnwindSafe) -> T {
     catch_unwind(run).unwrap_or_default()
 }
 

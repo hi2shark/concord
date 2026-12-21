@@ -459,7 +459,7 @@ proxy-groups:
             .health()
             .record(History::Configured, &key(url_a), ProbeResult::Failed);
     }
-    assert_eq!(node_b.health().median_delay_for(&key(url_a)), None);
+    assert!(node_b.health().delays_for(&key(url_a)).is_none());
     assert_eq!(rig.leaf_at("s", "w2.org"), "a");
 
     let up = rig.out.group("up").unwrap();

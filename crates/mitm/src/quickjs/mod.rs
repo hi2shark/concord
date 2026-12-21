@@ -1,5 +1,6 @@
 mod bytecode;
 mod fetch;
+pub(crate) mod profile;
 mod run;
 mod store;
 

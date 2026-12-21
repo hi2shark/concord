@@ -87,12 +87,6 @@ impl From<io::ErrorKind> for Fault {
 }
 
 impl Fault {
-    #[cfg(test)]
-    fn kind(&self) -> io::ErrorKind {
-        let (Fault::Source(err) | Fault::Sink(err) | Fault::Unknown(err)) = self;
-        err.kind()
-    }
-
     fn end(self, direction: Direction, up: &Half) -> RelayEnd {
         let (err, second) = match (self, direction) {
             (Fault::Sink(err), Direction::Upload) | (Fault::Source(err), Direction::Download) => {

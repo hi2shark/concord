@@ -248,11 +248,6 @@ impl<F: Future> Future for UntilCancelled<'_, F> {
     }
 }
 
-/// Whether this thread is in a runtime, for code that may not wait and must not start one.
-pub fn in_runtime() -> bool {
-    Handle::try_current().is_ok()
-}
-
 /// The worker threads of the runtime this thread is in, if it is in one.
 pub fn runtime_workers() -> Option<usize> {
     Handle::try_current()

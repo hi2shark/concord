@@ -155,11 +155,12 @@ async fn xhttp_h3_preserves_headers_padding_modes_and_independent_halves() {
                 http1: false,
                 dial: XhttpDial::Tcp(xhttp_dial(server)),
             });
-            let client = XhttpClient::new(
+            let client = XhttpClient::with_windows(
                 xhttp_opts(mode),
                 XhttpDial::Quic(dial),
                 download,
                 concord_common::Tasks::current(Default::default(), Default::default()),
+                None,
             )
             .unwrap();
             let mut stream = client.dial(&Default::default()).await.unwrap();
@@ -197,11 +198,12 @@ async fn xhttp_h3_xmux_reuses_connections_and_reset_dials_again() {
         max_connections: "1".into(),
         ..XhttpReuse::default()
     });
-    let client = XhttpClient::new(
+    let client = XhttpClient::with_windows(
         options,
         XhttpDial::Quic(dial),
         None,
         concord_common::Tasks::current(Default::default(), Default::default()),
+        None,
     )
     .unwrap();
     for i in 0..3 {

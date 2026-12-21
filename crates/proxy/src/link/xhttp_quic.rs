@@ -56,7 +56,11 @@ pub(super) fn dial(
         server: Address::new(server, port),
         server_name: Some(sni),
         crypto: quic_crypto(&options, ctx.trust.clone(), &["h3"])?,
-        transport: LinkTransport::Fixed(Arc::new(h3_transport(period)?)),
+        transport: {
+            let mut transport = h3_transport(period)?;
+            concord_quic::limit_windows(&mut transport, ctx.quic_windows);
+            LinkTransport::Fixed(Arc::new(transport))
+        },
         obfs: ObfsSpec::None,
         hop: None,
         tasks: ctx.tasks.clone(),

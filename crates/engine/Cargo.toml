@@ -12,8 +12,10 @@ repository.workspace = true
 doctest = false
 
 [features]
+default = ["script"]
+# JavaScript in MITM modules and DNS scripts. A host that leaves it out links no script engine.
+script = ["concord-mitm/script"]
 test-support = []
-external-ui = ["concord-config/external-ui"]
 
 [dependencies]
 concord-common = { workspace = true, features = ["io"] }
@@ -23,7 +25,7 @@ concord-download = { workspace = true }
 concord-group = { workspace = true }
 concord-inbound = { workspace = true }
 concord-mesh = { workspace = true }
-concord-mitm = { workspace = true }
+concord-mitm = { path = "../mitm", default-features = false }
 concord-net = { workspace = true }
 concord-platform = { workspace = true }
 concord-proxy = { workspace = true, features = ["server"] }
@@ -57,6 +59,7 @@ sha2 = { workspace = true }
 
 [dev-dependencies]
 aws-lc-rs = { workspace = true }
+concord-engine = { workspace = true, features = ["test-support"] }
 concord-common = { workspace = true, features = ["io", "testing"] }
 concord-mesh = { workspace = true, features = ["test-support"] }
 concord-mitm = { workspace = true, default-features = false, features = ["testing"] }

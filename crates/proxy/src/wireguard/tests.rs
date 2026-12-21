@@ -96,12 +96,13 @@ fn dns_answer(query: &[u8]) -> Option<Vec<u8>> {
 async fn server(client_public: PublicKey) -> Server {
     let secret = secret(1);
     let public = PublicKey::from(&secret);
-    let wired = Stack::start(
+    let wired = Stack::start_within(
         &StackConfig {
             addrs: vec![SERVER_TUNNEL_IP.into()],
             mtu: 1408,
             gso: false,
         },
+        None,
         &crate::testing::test_tasks(),
     );
     wired.stack.serve_tcp_echo(7);
@@ -162,7 +163,8 @@ fn client_with(
     let ProxyKind::WireGuard(opts) = &def.kind else {
         unreachable!()
     };
-    Arc::new(super::construct(&def, opts, tasks).unwrap())
+    let ctx = crate::ctx::BuildCtx::new(concord_tls::TrustStore::new(b"", vec![]), tasks);
+    Arc::new(super::construct(&def, opts, &ctx).unwrap())
 }
 
 async fn setup(extra: Value) -> (Server, Arc<WireGuard>) {
@@ -935,4 +937,33 @@ async fn a_warmed_wireguard_tunnel_on_tailscale_refuses_barred_flows() {
             .await
             .is_ok()
     );
+}
+
+#[tokio::test]
+async fn the_hosts_tcp_buffer_ceilings_reach_the_stack() {
+    let ceilings = Some(crate::stack::TcpBufferCeilings {
+        receive: std::num::NonZeroU32::new(300_000).unwrap(),
+        send: std::num::NonZeroU32::new(200_000).unwrap(),
+    });
+    let map = json!({
+        "name": "wg", "type": "wireguard",
+        "private-key": b64(&[2; 32]),
+        "ip": CLIENT_TUNNEL_IP.to_string(),
+        "server": "127.0.0.1", "port": 51820,
+        "public-key": b64(&[3; 32]),
+    });
+    let ProxyParse::Ok(def) = parse_proxy(map.as_object().unwrap(), &Capabilities::full()).unwrap()
+    else {
+        unreachable!()
+    };
+    let ProxyKind::WireGuard(opts) = &def.kind else {
+        unreachable!()
+    };
+    let mut ctx = crate::ctx::BuildCtx::new(
+        concord_tls::TrustStore::new(b"", vec![]),
+        crate::testing::test_tasks(),
+    );
+    ctx.tcp_buffers = ceilings;
+    let outbound = super::construct(&def, opts, &ctx).unwrap();
+    assert_eq!(outbound.shared.config.tcp_buffers, ceilings);
 }

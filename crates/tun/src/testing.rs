@@ -412,7 +412,7 @@ fn start(
 
 /// A descriptor `DeviceSource::Adopt` takes, and whether anything still holds it. Linux adopts
 /// only a TUN descriptor, so there it opens an interface, which takes `CAP_NET_ADMIN`.
-#[cfg(target_os = "linux")]
+#[cfg(linux_host)]
 pub fn adoptable() -> io::Result<(OwnedFd, impl Fn() -> bool)> {
     use std::os::fd::AsFd;
 
@@ -431,7 +431,7 @@ pub fn adoptable() -> io::Result<(OwnedFd, impl Fn() -> bool)> {
 }
 
 /// A descriptor `DeviceSource::Adopt` takes, and whether anything still holds it.
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(all(unix, not(linux_host)))]
 pub fn adoptable() -> io::Result<(OwnedFd, impl Fn() -> bool)> {
     use std::io::Read;
     use std::os::unix::net::UnixStream;

@@ -1,4 +1,5 @@
 use bytes::{Buf, Bytes};
+use concord_common::H2WindowLimit;
 use concord_common::stream_buffer::StreamBuffer;
 use concord_common::{BoxRead, BoxStream, BoxWrite, Stream};
 use h2::client::ResponseFuture;
@@ -53,11 +54,27 @@ pub fn h2_io_error(err: h2::Error) -> io::Error {
     io::Error::new(kind, err)
 }
 
-pub fn client_builder() -> h2::client::Builder {
+/// The stream and connection windows a client advertises under `limit`.
+pub(crate) fn windows_within(
+    stream: u32,
+    connection: u32,
+    limit: Option<H2WindowLimit>,
+) -> (u32, u32) {
+    match limit {
+        Some(limit) => (
+            stream.min(limit.stream()),
+            connection.min(limit.connection()),
+        ),
+        None => (stream, connection),
+    }
+}
+
+pub fn client_builder_within(limit: Option<H2WindowLimit>) -> h2::client::Builder {
+    let (stream, connection) = windows_within(STREAM_WINDOW, CONN_WINDOW, limit);
     let mut builder = h2::client::Builder::new();
     builder
-        .initial_window_size(STREAM_WINDOW)
-        .initial_connection_window_size(CONN_WINDOW)
+        .initial_window_size(stream)
+        .initial_connection_window_size(connection)
         .max_frame_size(MAX_FRAME_SIZE)
         .max_header_list_size(MAX_HEADER_LIST_SIZE)
         .initial_max_send_streams(INITIAL_MAX_SEND_STREAMS)

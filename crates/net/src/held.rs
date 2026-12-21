@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use concord_common::RawSocket;
-use concord_platform::{Platform, SocketIdentity, with_same_socket};
+use concord_platform::{Platform, Protection, SocketIdentity, with_same_socket};
 
 /// Sockets whose `protect` is owed: Android routes every socket of the VPN app into its VPN once
 /// it is established, sockets opened before then included, and protects one only while it is.
@@ -31,20 +31,23 @@ struct Entry {
 }
 
 impl Held {
-    /// Protects a socket the caller owns, or holds it for the next activation.
-    pub(crate) fn guard(&self, platform: &dyn Platform, socket: RawSocket) {
+    /// Asks for a socket the caller owns to be protected, and holds it for the next activation
+    /// where that is deferred. Returns the first answer.
+    pub(crate) fn guard(&self, platform: &dyn Platform, socket: RawSocket) -> Protection {
         let seen = self.activations.load(Ordering::Acquire);
-        if platform.protect(socket) {
-            return;
+        let answer = platform.protect(socket);
+        if answer != Protection::Deferred {
+            return answer;
         }
         let kind = *self.identity.get_or_init(|| SocketIdentity::probe(socket));
         let Some(identity) = kind.of(socket) else {
             tracing::warn!("protect: socket {} has no identity; not held", socket.0);
-            return;
+            return answer;
         };
         self.hold(Entry { socket, identity }, seen, |entry| {
             Some(platform.protect(entry.socket))
         });
+        answer
     }
 
     /// Protects every held socket that is still open, through a duplicate of its descriptor so a
@@ -65,7 +68,7 @@ impl Held {
             })
         };
         for entry in taken {
-            if protect(&entry) == Some(false) {
+            if owed(protect(&entry)) {
                 self.hold(entry, seen, protect);
             }
         }
@@ -73,7 +76,7 @@ impl Held {
 
     /// Holds `entry`, refused under `seen` activations, unless an activation came in between:
     /// then it tries again. `protect` answers `None` for a socket that is gone.
-    fn hold(&self, entry: Entry, mut seen: u64, protect: impl Fn(&Entry) -> Option<bool>) {
+    fn hold(&self, entry: Entry, mut seen: u64, protect: impl Fn(&Entry) -> Option<Protection>) {
         loop {
             {
                 let mut state = self.lock();
@@ -84,7 +87,7 @@ impl Held {
                 }
                 seen = now;
             }
-            if protect(&entry) != Some(false) {
+            if !owed(protect(&entry)) {
                 return;
             }
         }
@@ -110,6 +113,11 @@ impl Held {
     pub(crate) fn len(&self) -> usize {
         self.lock().sockets.len()
     }
+}
+
+/// A held socket stays held until it is protected or gone.
+fn owed(answer: Option<Protection>) -> bool {
+    matches!(answer, Some(Protection::Deferred | Protection::Refused))
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "android")))]

@@ -132,15 +132,14 @@ macro_rules! with_methods {
             { kind: unary, fun: debug_crash, name: "debug.crash", exec: Concurrent, params: $crate::types::Empty, result: $crate::types::Empty, event: (), policy: None, cap: Debug }
 
             { kind: unary, fun: config_apply, name: "config.apply", exec: Serial, params: $crate::types::ConfigApplyParams, result: $crate::types::ConfigApplyResult, event: (), policy: None, cap: None }
+            { kind: unary, fun: config_compose, name: "config.compose", exec: Serial, params: $crate::types::ConfigComposeParams, result: $crate::types::ConfigApplyResult, event: (), policy: None, cap: None }
             { kind: unary, fun: config_patch, name: "config.patch", exec: Serial, params: $crate::types::ConfigPatchParams, result: $crate::types::ChangeSeq, event: (), policy: None, cap: None }
             { kind: unary, fun: config_general, name: "config.general", exec: Concurrent, params: $crate::types::Empty, result: $crate::types::GeneralState, event: (), policy: None, cap: None }
             { kind: unary, fun: config_validate, name: "config.validate", exec: Concurrent, params: $crate::types::ConfigValidateParams, result: $crate::types::ConfigValidateResult, event: (), policy: None, cap: None }
             { kind: unary, fun: config_decrypt, name: "config.decrypt", exec: Concurrent, params: $crate::types::ConfigDecryptParams, result: $crate::types::TextResult, event: (), policy: None, cap: None }
-            { kind: unary, fun: config_read, name: "config.read", exec: Concurrent, params: $crate::types::ConfigReadParams, result: $crate::types::ConfigReadResult, event: (), policy: None, cap: None }
 
             { kind: unary, fun: profile_inspect, name: "profile.inspect", exec: Concurrent, params: $crate::types::ProfileParams, result: $crate::types::ProfileInspect, event: (), policy: None, cap: None }
-            { kind: unary, fun: profile_outbounds, name: "profile.outbounds", exec: Concurrent, params: $crate::types::ProfileParams, result: $crate::types::ProfileOutbounds, event: (), policy: None, cap: None }
-            { kind: unary, fun: profile_build, name: "profile.build", exec: Concurrent, params: $crate::types::ProfileBuildParams, result: $crate::types::TextResult, event: (), policy: None, cap: None }
+            { kind: unary, fun: profile_preview, name: "profile.preview", exec: Concurrent, params: $crate::types::ProfilePreviewParams, result: $crate::types::ProfilePreview, event: (), policy: None, cap: None }
             { kind: unary, fun: profile_clear_effect, name: "profile.clearEffect", exec: Concurrent, params: $crate::types::ClearEffectParams, result: $crate::types::Empty, event: (), policy: None, cap: None }
 
             { kind: unary, fun: proxy_groups, name: "proxy.groups", exec: Concurrent, params: $crate::types::Empty, result: $crate::types::ProxyGroups, event: (), policy: None, cap: None }

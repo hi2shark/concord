@@ -666,7 +666,7 @@ dependencies = [
 
 [[package]]
 name = "concord-common"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -683,7 +683,7 @@ dependencies = [
 
 [[package]]
 name = "concord-config"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "age",
  "base64 0.23.1",
@@ -705,7 +705,7 @@ dependencies = [
 
 [[package]]
 name = "concord-dns"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -732,7 +732,7 @@ dependencies = [
 
 [[package]]
 name = "concord-download"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -752,7 +752,7 @@ dependencies = [
 
 [[package]]
 name = "concord-dylib"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "concord-platform",
  "libc",
@@ -763,11 +763,11 @@ dependencies = [
 
 [[package]]
 name = "concord-easytier-abi"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "concord-easytier-host"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "concord-dylib",
  "concord-easytier-abi",
@@ -794,7 +794,7 @@ dependencies = [
 
 [[package]]
 name = "concord-group"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -820,7 +820,7 @@ dependencies = [
 
 [[package]]
 name = "concord-inbound"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -828,6 +828,7 @@ dependencies = [
  "concord-platform",
  "futures-util",
  "httparse",
+ "libc",
  "socket2",
  "thiserror 2.0.21",
  "tokio",
@@ -837,7 +838,7 @@ dependencies = [
 
 [[package]]
 name = "concord-net"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "concord-common",
@@ -852,7 +853,7 @@ dependencies = [
 
 [[package]]
 name = "concord-netstack"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "concord-common",
  "concord-platform",
@@ -863,16 +864,20 @@ dependencies = [
 
 [[package]]
 name = "concord-platform"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
+ "bytes",
  "concord-common",
+ "http",
  "libc",
+ "percent-encoding",
  "rustls-native-certs",
  "rustls-pki-types",
  "serde_json",
  "socket2",
  "thiserror 2.0.21",
+ "time",
  "tokio",
  "tracing",
  "windows-sys 0.61.2",
@@ -880,7 +885,7 @@ dependencies = [
 
 [[package]]
 name = "concord-proxy"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes",
  "arc-swap",
@@ -949,7 +954,7 @@ dependencies = [
 
 [[package]]
 name = "concord-quic"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake2",
  "bytes",
@@ -965,7 +970,7 @@ dependencies = [
 
 [[package]]
 name = "concord-rules"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aho-corasick",
  "arc-swap",
@@ -986,7 +991,7 @@ dependencies = [
 
 [[package]]
 name = "concord-tls"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes-gcm",
  "arc-swap",
@@ -1017,7 +1022,7 @@ dependencies = [
 
 [[package]]
 name = "concord-transport"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -1040,7 +1045,7 @@ dependencies = [
 
 [[package]]
 name = "concord-tunnel"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-swap",
  "async-trait",

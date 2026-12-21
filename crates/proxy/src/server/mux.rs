@@ -241,7 +241,7 @@ mod tests {
             ));
             Box::pin(async move { Ok(Box::new(near) as BoxStream) })
         });
-        SingMuxClient::new(options, dial, crate::testing::test_tasks())
+        SingMuxClient::with_windows(options, dial, crate::testing::test_tasks(), None)
     }
 
     fn options(protocol: MuxProtocol, padding: bool) -> SingMuxOptions {

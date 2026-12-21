@@ -29,7 +29,7 @@ mod views;
 #[cfg(all(test, unix))]
 pub(crate) use resource::read_resource;
 pub(crate) use resource::{FileKind, FileRecord, FileRef, PreparedResources};
-pub use resource::{LocalBody, ResourceDir};
+pub use resource::{LocalBody, PinKey, PinRead, Pins, ResourceDir};
 
 /// The piece a map-local file is answered in. A file no larger than one piece stays in memory:
 /// answering it from disk would take its whole size per answer anyway.
@@ -1082,7 +1082,7 @@ mod tests {
         assert_eq!(small.body.bytes().len(), LOCAL_PIECE);
         let large = local(r#"^https://a\.test/x data="large""#, dir.path()).unwrap();
         assert!(
-            matches!(&large.body, LocalBody::File { path, .. } if *path == dir.path().join("large")),
+            matches!(&large.body, LocalBody::File { path, range: None, .. } if *path == dir.path().join("large")),
             "{:?}",
             large.body
         );

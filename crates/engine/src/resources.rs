@@ -1,6 +1,8 @@
 mod fetch;
 mod geo;
 mod rule_cache;
+#[cfg(test)]
+mod rule_etag_tests;
 mod rule_providers;
 
 #[cfg(all(test, unix))]

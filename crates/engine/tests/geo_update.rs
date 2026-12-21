@@ -53,7 +53,7 @@ impl Rig {
         let events = Arc::new(Events::default());
         let engine = Engine::new(EngineConfig {
             sink: events.clone(),
-            android: false,
+            host: concord_engine::HostProfile::native(),
             platform: Arc::new(NativePlatform::new()),
         });
         let home = tempfile::tempdir().unwrap();

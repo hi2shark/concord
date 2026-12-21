@@ -13,8 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::engine::{Core, MitmEngine};
 use crate::script::{
-    EVENT_ENGINE_STARTED, ScriptDial, ScriptError, ScriptEvent, ScriptInvocation, ScriptKind,
-    ScriptResult,
+    ScriptDial, ScriptError, ScriptEvent, ScriptInvocation, ScriptKind, ScriptResult,
 };
 
 /// The schedule reads the wall clock at least this often, because timers run
@@ -41,19 +40,7 @@ pub(crate) fn task_flow(host: &str, port: u16) -> InterceptFlow {
         src: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
         dst: Address::new(host, port),
     };
-    let (host, dst_ip) = match &meta.dst {
-        Address::Socket(addr) => (None, Some(addr.ip())),
-        Address::Domain(name, _) => (Some(name.clone()), None),
-    };
-    InterceptFlow {
-        meta,
-        host,
-        sniffed: false,
-        dst_ip,
-        port,
-        timing: ConnTiming::start(),
-        dns_queries: Vec::new(),
-    }
+    InterceptFlow::to_dst(meta, ConnTiming::start())
 }
 
 pub(crate) struct TaskDial {
@@ -183,10 +170,6 @@ impl MitmEngine {
         }
         Ok(output)
     }
-
-    pub fn notify_started(&self) {
-        self.notify(EVENT_ENGINE_STARTED);
-    }
 }
 
 /// Why a script run on request did not start. A script that starts and fails reports in
@@ -295,17 +278,18 @@ impl Drop for Release {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use concord_common::intercept::FlowName;
 
     #[test]
     fn task_requests_are_routed_by_host() {
         let flow = task_flow("example.test", 443);
         assert!(flow.is_inner() && flow.meta.network == Network::Tcp);
         assert_eq!(
-            (flow.host.as_deref(), flow.dst_ip, flow.port),
-            (Some("example.test"), None, 443)
+            (&flow.name, flow.dst_ip, flow.port),
+            (&FlowName::Given("example.test".into()), None, 443)
         );
         let flow = task_flow("::ffff:1.2.3.4", 80);
-        assert_eq!(flow.host, None);
+        assert_eq!(flow.name, FlowName::Unnamed);
         assert_eq!(flow.dst_ip, Some(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))));
     }
 }

@@ -36,6 +36,7 @@ route_manager = { workspace = true }
 core-foundation = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
+md-5 = { workspace = true }
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
@@ -51,11 +52,12 @@ windows-sys = { workspace = true, features = [
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 mio = { workspace = true }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(all(target_os = "linux", not(target_env = "ohos")))'.dependencies]
 rtnetlink = { workspace = true }
 socket2 = { workspace = true }
 
 [dev-dependencies]
+md-5 = { workspace = true }
 concord-test-support = { workspace = true }
 concord-tun = { path = ".", features = ["testing"] }
 tokio = { workspace = true, features = ["full", "test-util"] }

@@ -67,6 +67,9 @@ pub use limits::{
 pub use module_view::{IgnoredView, ModuleView, RuleView};
 #[cfg(feature = "script")]
 pub use quickjs::QuickJs;
+#[cfg(feature = "script")]
+pub use quickjs::profile::run_profile_script;
+pub use rules::{PinKey, PinRead, Pins};
 pub use script::{
     CompileError, ConsoleSink, EVENT_ENGINE_STARTED, EVENT_NETWORK_CHANGED, EVENT_PROFILE_RELOADED,
     HeaderList, ScriptDial, ScriptError, ScriptHost, ScriptInvocation, ScriptProgram,

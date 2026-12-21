@@ -113,10 +113,6 @@ impl Queues {
         }
     }
 
-    pub fn len(&self) -> usize {
-        self.inboxes.len()
-    }
-
     /// Keeps existing owners. New SYNs rotate independently of older idle connections;
     /// the first connection stays on its receiving queue.
     pub fn claim(&self, key: Key, me: usize) -> usize {

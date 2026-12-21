@@ -1,73 +1,11 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use concord_common::addr::unmap;
-use concord_common::cidr::IpCidrSet;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Cidr {
-    addr: IpAddr,
-    len: u8,
-}
-
-impl Cidr {
-    pub fn new(addr: IpAddr, len: u8) -> Option<Self> {
-        let max = if addr.is_ipv4() { 32 } else { 128 };
-        (len <= max).then_some(Cidr { addr, len })
-    }
-
-    /// An IPv4-mapped address is compared as IPv4, as `netip.Prefix.Contains` is
-    /// called after `Unmap` upstream.
-    pub fn contains(&self, ip: IpAddr) -> bool {
-        match (self.addr, unmap(ip)) {
-            (IpAddr::V4(net), IpAddr::V4(ip)) => {
-                let mask = u32::MAX.checked_shl(32 - u32::from(self.len)).unwrap_or(0);
-                u32::from(net) & mask == u32::from(ip) & mask
-            }
-            (IpAddr::V6(net), IpAddr::V6(ip)) => {
-                let mask = u128::MAX
-                    .checked_shl(128 - u32::from(self.len))
-                    .unwrap_or(0);
-                u128::from(net) & mask == u128::from(ip) & mask
-            }
-            _ => false,
-        }
-    }
-
-    pub fn any_v4() -> Self {
-        Cidr {
-            addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            len: 0,
-        }
-    }
-
-    pub fn any_v6() -> Self {
-        Cidr {
-            addr: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-            len: 0,
-        }
-    }
-}
-
-impl FromStr for Cidr {
-    type Err = ();
-
-    fn from_str(text: &str) -> Result<Self, ()> {
-        match text.split_once('/') {
-            Some((addr, len)) => {
-                let addr: IpAddr = addr.parse().map_err(|_| ())?;
-                Cidr::new(addr, len.parse().map_err(|_| ())?).ok_or(())
-            }
-            None => {
-                let addr: IpAddr = text.parse().map_err(|_| ())?;
-                Cidr::new(addr, if addr.is_ipv4() { 32 } else { 128 }).ok_or(())
-            }
-        }
-    }
-}
+use concord_common::cidr::{IpCidr, IpCidrSet};
+use concord_platform::{KEEP_ALIVE_IDLE, KEEP_ALIVE_INTERVAL};
 
 #[derive(Clone, Debug)]
 pub struct ListenSpec {
@@ -82,11 +20,11 @@ pub struct ListenSpec {
     pub allow_lan: bool,
     pub authentication: Vec<(String, String)>,
     /// Sources that connect without credentials, as mihomo's `skip-auth-prefixes`.
-    pub skip_auth: Vec<Cidr>,
+    pub skip_auth: Vec<IpCidr>,
     /// The `user:pass` the host's own requests carry, accepted from loopback clients only.
     pub host_credential: Option<(String, String)>,
-    pub lan_allowed_ips: Vec<Cidr>,
-    pub lan_disallowed_ips: Vec<Cidr>,
+    pub lan_allowed_ips: Vec<IpCidr>,
+    pub lan_disallowed_ips: Vec<IpCidr>,
     pub tcp_keepalive: bool,
     pub keepalive_idle_secs: u32,
     pub keepalive_interval_secs: u32,
@@ -106,7 +44,16 @@ impl Default for ListenSpec {
             authentication: Vec::new(),
             skip_auth: Vec::new(),
             host_credential: None,
-            lan_allowed_ips: vec![Cidr::any_v4(), Cidr::any_v6()],
+            lan_allowed_ips: vec![
+                IpCidr {
+                    addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                    prefix: 0,
+                },
+                IpCidr {
+                    addr: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                    prefix: 0,
+                },
+            ],
             lan_disallowed_ips: Vec::new(),
             tcp_keepalive: true,
             keepalive_idle_secs: 0,
@@ -201,6 +148,23 @@ impl<'a> AuthMode<'a> {
     }
 }
 
+/// What a proxy handshake asks of the logins it checks a client against.
+pub(crate) trait Asks: Copy {
+    /// Whether a client has to log in at all.
+    fn requires(self) -> bool;
+    fn authenticate(self, credentials: Option<(&[u8], &[u8])>) -> Option<Authenticated>;
+}
+
+impl Asks for CredentialPolicy<'_> {
+    fn requires(self) -> bool {
+        matches!(self.mode, AuthMode::Required(_))
+    }
+
+    fn authenticate(self, credentials: Option<(&[u8], &[u8])>) -> Option<Authenticated> {
+        CredentialPolicy::authenticate(self, credentials)
+    }
+}
+
 /// Authentication policy shared by HTTP and SOCKS inbounds.
 #[derive(Clone, Copy)]
 pub(crate) struct CredentialPolicy<'a> {
@@ -217,10 +181,6 @@ impl<'a> CredentialPolicy<'a> {
             mode: auth.map_or(AuthMode::Open, AuthMode::Required),
             host,
         }
-    }
-
-    pub(crate) fn mode(self) -> AuthMode<'a> {
-        self.mode
     }
 
     pub(crate) fn authenticate(self, credentials: Option<(&[u8], &[u8])>) -> Option<Authenticated> {
@@ -245,8 +205,8 @@ pub(crate) struct Policy {
     pub(crate) keepalive: Option<Keepalive>,
 }
 
-fn cidr_set(items: &[Cidr]) -> IpCidrSet {
-    items.iter().map(|cidr| (cidr.addr, cidr.len)).collect()
+fn cidr_set(items: &[IpCidr]) -> IpCidrSet {
+    items.iter().map(|cidr| (cidr.addr, cidr.prefix)).collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -255,11 +215,9 @@ pub(crate) struct Keepalive {
     pub(crate) interval: Duration,
 }
 
-const DEFAULT_KEEPALIVE: Duration = Duration::from_secs(15);
-
-fn keepalive_secs(secs: u32) -> Duration {
+fn keepalive_secs(secs: u32, default: Duration) -> Duration {
     if secs == 0 {
-        DEFAULT_KEEPALIVE
+        default
     } else {
         Duration::from_secs(u64::from(secs))
     }
@@ -278,8 +236,8 @@ impl Policy {
             allowed: cidr_set(&spec.lan_allowed_ips),
             disallowed: cidr_set(&spec.lan_disallowed_ips),
             keepalive: spec.tcp_keepalive.then(|| Keepalive {
-                idle: keepalive_secs(spec.keepalive_idle_secs),
-                interval: keepalive_secs(spec.keepalive_interval_secs),
+                idle: keepalive_secs(spec.keepalive_idle_secs, KEEP_ALIVE_IDLE),
+                interval: keepalive_secs(spec.keepalive_interval_secs, KEEP_ALIVE_INTERVAL),
             }),
         }
     }
@@ -308,8 +266,12 @@ impl Policy {
 mod tests {
     use super::*;
 
-    fn cidr(text: &str) -> Cidr {
-        text.parse().unwrap()
+    fn cidr(text: &str) -> IpCidr {
+        let text = match text.contains('/') {
+            true => text.to_owned(),
+            false => format!("{text}/{}", if text.contains(':') { 128 } else { 32 }),
+        };
+        IpCidr::parse(&text).unwrap()
     }
 
     #[test]
@@ -328,8 +290,8 @@ mod tests {
         let secs = Duration::from_secs;
         let mut spec = ListenSpec::default();
         let default = Keepalive {
-            idle: secs(15),
-            interval: secs(15),
+            idle: secs(300),
+            interval: secs(75),
         };
         assert_eq!(Policy::from_spec(&spec).keepalive, Some(default));
         spec.keepalive_idle_secs = 120;
@@ -347,17 +309,25 @@ mod tests {
 
     #[test]
     fn mapped_addresses_are_compared_as_ipv4() {
-        assert!(cidr("192.168.0.0/16").contains("::ffff:192.168.1.1".parse().unwrap()));
-        assert!(!cidr("::/0").contains("::ffff:192.168.1.1".parse().unwrap()));
+        let mapped = Policy::from_spec(&ListenSpec {
+            lan_allowed_ips: vec![cidr("192.168.0.0/16")],
+            ..Default::default()
+        });
+        assert!(mapped.admits("::ffff:192.168.1.1".parse().unwrap()));
+        let v6_only = Policy::from_spec(&ListenSpec {
+            lan_allowed_ips: vec![cidr("::/0")],
+            ..Default::default()
+        });
+        assert!(!v6_only.admits("::ffff:192.168.1.1".parse().unwrap()));
     }
 
     #[test]
     fn bare_addresses_are_host_prefixes_and_bad_lengths_fail() {
         assert!(cidr("1.2.3.4").contains("1.2.3.4".parse().unwrap()));
         assert!(!cidr("1.2.3.4").contains("1.2.3.5".parse().unwrap()));
-        assert!("1.2.3.4/33".parse::<Cidr>().is_err());
-        assert!("::/129".parse::<Cidr>().is_err());
-        assert!("nope".parse::<Cidr>().is_err());
+        assert!(IpCidr::parse("1.2.3.4/33").is_none());
+        assert!(IpCidr::parse("::/129").is_none());
+        assert!(IpCidr::parse("nope").is_none());
     }
 
     #[test]
@@ -469,9 +439,9 @@ mod tests {
         ];
 
         for &(allow, deny, skip) in cases {
-            let allowed: Vec<Cidr> = allow.iter().map(|s| cidr(s)).collect();
-            let disallowed: Vec<Cidr> = deny.iter().map(|s| cidr(s)).collect();
-            let skip_auth: Vec<Cidr> = skip.iter().map(|s| cidr(s)).collect();
+            let allowed: Vec<IpCidr> = allow.iter().map(|s| cidr(s)).collect();
+            let disallowed: Vec<IpCidr> = deny.iter().map(|s| cidr(s)).collect();
+            let skip_auth: Vec<IpCidr> = skip.iter().map(|s| cidr(s)).collect();
             let spec = ListenSpec {
                 authentication: vec![("u".into(), "p".into())],
                 lan_allowed_ips: allowed.clone(),
@@ -481,14 +451,14 @@ mod tests {
             };
             let policy = Policy::from_spec(&spec);
             for &ip in &probes {
-                let linear_admit = allowed.iter().any(|net| net.contains(ip))
-                    && !disallowed.iter().any(|net| net.contains(ip));
+                let linear_admit = allowed.iter().any(|net| net.contains(unmap(ip)))
+                    && !disallowed.iter().any(|net| net.contains(unmap(ip)));
                 assert_eq!(
                     policy.admits(ip),
                     linear_admit,
                     "admits {allow:?}/{deny:?} {ip}"
                 );
-                let linear_auth = !skip_auth.iter().any(|net| net.contains(ip));
+                let linear_auth = !skip_auth.iter().any(|net| net.contains(unmap(ip)));
                 assert_eq!(
                     policy.authenticator(ip).is_some(),
                     linear_auth,

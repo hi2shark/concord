@@ -66,38 +66,16 @@ impl PreparedResources {
         def: &MitmDef,
         dir: &ResourceDir,
         inline_files: &HashMap<String, Vec<u8>>,
+        pins: &Pins,
     ) -> Self {
-        let jq = def.body_rewrite.iter().filter_map(|line| match &line.read {
-            Read::Ok(rule) => match &rule.action {
-                BodyActionDef::JqFile(name) => Some(FileRef::new("jq file", name, FileKind::Whole)),
-                _ => None,
-            },
-            _ => None,
-        });
-        let maps = def.map_local.iter().chain(&def.request_body_mock);
-        let maps = maps.filter_map(|line| match &line.read {
-            Read::Ok(rule) => match rule.body {
-                MapLocalBody::File { base64 } => {
-                    let kind = if base64 {
-                        FileKind::Whole
-                    } else {
-                        FileKind::LocalRaw
-                    };
-                    Some(FileRef::new("data", &rule.data, kind))
-                }
-                _ => None,
-            },
-            _ => None,
-        });
-        let scripts = def.script.iter().filter_map(|line| match &line.read {
-            Read::Ok(script) => Some(FileRef::new("script-path", &script.path, FileKind::Whole)),
-            _ => None,
-        });
         let mut out = Self::default();
-        for file in jq.chain(maps).chain(scripts) {
-            out.files
-                .entry(file)
-                .or_insert_with_key(|file| load(dir, inline_files, file));
+        for file in file_refs(def) {
+            out.files.entry(file).or_insert_with_key(|file| {
+                match (inline_files.contains_key(&file.name), pins.0.get(file)) {
+                    (false, Some(pinned)) => pinned.clone(),
+                    _ => load(dir, inline_files, file),
+                }
+            });
         }
         out
     }
@@ -154,6 +132,149 @@ impl PreparedResources {
     }
 }
 
+/// Every resource file `def` reads: jq files, `map-local` and `request-body-mock` files, scripts.
+fn file_refs(def: &MitmDef) -> impl Iterator<Item = FileRef> + '_ {
+    let jq = def.body_rewrite.iter().filter_map(|line| match &line.read {
+        Read::Ok(rule) => match &rule.action {
+            BodyActionDef::JqFile(name) => Some(FileRef::new("jq file", name, FileKind::Whole)),
+            _ => None,
+        },
+        _ => None,
+    });
+    let maps = def.map_local.iter().chain(&def.request_body_mock);
+    let maps = maps.filter_map(|line| match &line.read {
+        Read::Ok(rule) => match rule.body {
+            MapLocalBody::File { base64 } => {
+                let kind = if base64 {
+                    FileKind::Whole
+                } else {
+                    FileKind::LocalRaw
+                };
+                Some(FileRef::new("data", &rule.data, kind))
+            }
+            _ => None,
+        },
+        _ => None,
+    });
+    let scripts = def.script.iter().filter_map(|line| match &line.read {
+        Read::Ok(script) => Some(FileRef::new("script-path", &script.path, FileKind::Whole)),
+        _ => None,
+    });
+    jq.chain(maps).chain(scripts)
+}
+
+/// A local resource file an apply reads, named as its section names it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PinKey(FileRef);
+
+impl PinKey {
+    /// `None` for a parameter no section reads a file for.
+    pub fn new(param: &str, name: &str, whole: bool) -> Option<PinKey> {
+        let param = ["jq file", "data", "script-path"]
+            .into_iter()
+            .find(|known| *known == param)?;
+        let kind = if whole {
+            FileKind::Whole
+        } else {
+            FileKind::LocalRaw
+        };
+        Some(PinKey(FileRef::new(param, name, kind)))
+    }
+
+    pub fn param(&self) -> &'static str {
+        self.0.param
+    }
+
+    pub fn name(&self) -> &str {
+        &self.0.name
+    }
+
+    /// Whether the compile reads it whole, rather than answering with it as it is.
+    pub fn whole(&self) -> bool {
+        self.0.kind == FileKind::Whole
+    }
+}
+
+/// What an apply's one read of a local resource file found, before it is kept.
+pub enum PinRead {
+    Bytes(Bytes),
+    /// A `map-local` file larger than `LOCAL_PIECE`, `len` bytes long when opened; it is copied
+    /// where it is kept rather than held in memory.
+    File {
+        file: File,
+        len: u64,
+    },
+}
+
+/// The local resource files an apply read, each as it was read once: every compile of that
+/// apply, and a replay of it, takes these and never reads the resources directory again. A
+/// file named by a URL, kept in the managed directory, is not among them.
+#[derive(Clone, Default)]
+pub struct Pins(HashMap<FileRef, Prepared>);
+
+impl Pins {
+    /// Whether a pinned data file of `len` bytes is answered from where it was saved rather than
+    /// held in memory, as a map-local file read from disk is.
+    pub fn streamed(len: u64) -> bool {
+        len > LOCAL_PIECE as u64
+    }
+
+    /// Reads every local file `def` names from `dir`, those in `inline` left out.
+    pub fn read(
+        def: &MitmDef,
+        dir: &ResourceDir,
+        inline: &HashMap<String, Vec<u8>>,
+    ) -> Vec<(PinKey, Result<PinRead, LineError>)> {
+        let mut seen = std::collections::HashSet::new();
+        file_refs(def)
+            .filter(|file| !file.name.contains("://") && !inline.contains_key(&file.name))
+            .filter(|file| seen.insert(file.clone()))
+            .map(|file| {
+                let read = match file.kind {
+                    FileKind::Whole => read_resource(dir, file.param, &file.name)
+                        .map(|bytes| PinRead::Bytes(bytes.into())),
+                    FileKind::LocalRaw => {
+                        open_resource(dir, "data", &file.name).and_then(|(_, opened, len)| {
+                            if Pins::streamed(len) {
+                                return Ok(PinRead::File { file: opened, len });
+                            }
+                            read_open_file(opened, LOCAL_PIECE as u64)
+                                .map(|bytes| PinRead::Bytes(bytes.into()))
+                                .map_err(|err| resource_read_error("data", &file.name, err))
+                        })
+                    }
+                };
+                (PinKey(file), read)
+            })
+            .collect()
+    }
+
+    pub fn bytes(&mut self, key: PinKey, bytes: Bytes) {
+        let digest = ResourceSeen::Content(Sha256::digest(&bytes).into());
+        self.0.insert(key.0, Ok((LocalBody::Bytes(bytes), digest)));
+    }
+
+    /// `len` bytes at `offset` of a file under `home` that never changes.
+    pub fn slice(&mut self, key: PinKey, home: Arc<HomeDir>, path: PathBuf, offset: u64, len: u64) {
+        let seen = ResourceSeen::Slice {
+            path: path.clone(),
+            offset,
+            len,
+        };
+        let body = LocalBody::File {
+            home,
+            path,
+            range: Some((offset, len)),
+        };
+        self.0.insert(key.0, Ok((body, seen)));
+    }
+
+    /// A file that could not be read, failing every compile with `message` as it did the first.
+    pub fn missing(&mut self, key: PinKey, message: String) {
+        self.0.insert(key.0, Err(LineError::resource(message)));
+    }
+}
+
 fn seen_of(found: &Prepared) -> Result<ResourceSeen, LineError> {
     found
         .as_ref()
@@ -177,11 +298,12 @@ fn load(dir: &ResourceDir, inline_files: &HashMap<String, Vec<u8>>, file: &FileR
 #[derive(Debug, Clone)]
 pub enum LocalBody {
     Bytes(Bytes),
-    /// A file in the resources directory larger than [LOCAL_PIECE], read at each answer through
-    /// its owning [`HomeDir`].
+    /// A file larger than [LOCAL_PIECE], read at each answer through its owning [`HomeDir`]: a
+    /// file in the resources directory, or the `(offset, len)` of a file that never changes.
     File {
         home: Arc<HomeDir>,
         path: PathBuf,
+        range: Option<(u64, u64)>,
     },
 }
 
@@ -306,6 +428,13 @@ pub(crate) enum ResourceSeen {
     /// A `map-local` file larger than [LOCAL_PIECE]: each answer reads it from disk, so its
     /// content is not part of what the compile made.
     ReadAtAnswer,
+    /// The `(offset, len)` of a file that never changes, which each answer reads: a compile
+    /// over another file or range answers with other bytes.
+    Slice {
+        path: PathBuf,
+        offset: u64,
+        len: u64,
+    },
 }
 
 /// Opens a regular file inside the resources directory via [`HomeDir::open_read`].
@@ -348,9 +477,14 @@ fn open_resource(
 
 pub(super) fn local_file(dir: &ResourceDir, name: &str) -> Prepared {
     let (path, file, len) = open_resource(dir, "data", name)?;
-    if len > LOCAL_PIECE as u64 {
+    if Pins::streamed(len) {
         let home = dir.home().clone();
-        return Ok((LocalBody::File { home, path }, ResourceSeen::ReadAtAnswer));
+        let body = LocalBody::File {
+            home,
+            path,
+            range: None,
+        };
+        return Ok((body, ResourceSeen::ReadAtAnswer));
     }
     let bytes = read_open_file(file, LOCAL_PIECE as u64)
         .map_err(|err| resource_read_error("data", name, err))?;
@@ -388,5 +522,21 @@ mod tests {
         std::fs::write(&grown, vec![b'x'; 4096]).unwrap();
         let read_fd_err = read_open_file(File::open(&grown).unwrap(), 1024).unwrap_err();
         assert_eq!(BudgetExceeded::from_io(&read_fd_err).unwrap().limit, 1024);
+    }
+
+    #[test]
+    fn a_pinned_slice_is_the_same_resource_only_as_the_same_range_of_the_same_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = std::sync::Arc::new(concord_platform::HomeDir::new(dir.path()));
+        let seen = |path: &str, offset: u64| {
+            let mut pins = Pins::default();
+            let key = PinKey::new("data", "big.bin", false).unwrap();
+            let file = key.0.clone();
+            pins.slice(key, home.clone(), PathBuf::from(path), offset, 40_000);
+            seen_of(&pins.0[&file])
+        };
+        assert_eq!(seen("accepted/a.body", 10), seen("accepted/a.body", 10));
+        assert_ne!(seen("accepted/a.body", 10), seen("accepted/b.body", 10));
+        assert_ne!(seen("accepted/a.body", 10), seen("accepted/a.body", 20));
     }
 }

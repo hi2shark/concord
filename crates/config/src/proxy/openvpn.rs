@@ -76,17 +76,21 @@ pub(super) fn parse(f: &mut Fields<'_>) -> Result<OpenVpnOpts> {
     let tcp = match f.string("proto")?.trim().to_ascii_lowercase().as_str() {
         "" | "udp" | "udp4" => false,
         "tcp" | "tcp-client" | "tcp4" | "tcp4-client" => true,
-        _ => {
-            return invalid("'proto': unsupported openvpn proto, only udp and tcp are supported");
+        other => {
+            return invalid(format!(
+                "unsupported openvpn proto {other:?}: only udp and tcp are supported"
+            ));
         }
     };
     let dev = f.string("dev")?.trim().to_ascii_lowercase();
     if !dev.is_empty() && dev != "tun" {
-        return invalid("'dev': unsupported openvpn dev, only dev tun is supported");
+        return invalid(format!(
+            "unsupported openvpn dev {dev:?}: only dev tun is supported"
+        ));
     }
     let cipher = normalize_openvpn_cipher(&f.string("cipher")?);
     if !OPENVPN_CIPHERS.contains(&cipher.as_str()) {
-        return invalid("'cipher': unsupported openvpn cipher");
+        return invalid(format!("unsupported openvpn cipher {cipher:?}"));
     }
     let auth = match f.string("auth")?.trim().to_ascii_uppercase().as_str() {
         "" => "SHA256".to_string(),
@@ -94,13 +98,13 @@ pub(super) fn parse(f: &mut Fields<'_>) -> Result<OpenVpnOpts> {
         other => other.to_string(),
     };
     if !OPENVPN_AUTHS.contains(&auth.as_str()) {
-        return invalid("'auth': unsupported openvpn auth");
+        return invalid(format!("unsupported openvpn auth {auth:?}"));
     }
     let key_direction = f.string("key-direction")?;
     if !matches!(key_direction.as_str(), "" | "0" | "1") {
-        return invalid(
-            "'key-direction': unsupported openvpn key-direction, only '1' and '0' are supported",
-        );
+        return invalid(format!(
+            "unsupported openvpn key-direction {key_direction:?}: only '1' and '0' are supported"
+        ));
     }
     let tran_window = if f.has("tran-window") {
         Some(seconds(f, "tran-window", "tran-window")?)

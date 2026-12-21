@@ -3055,6 +3055,7 @@ async fn mitm_starts_on_its_default_limits_and_rejects_invalid_ones() {
                 limits,
                 mitm.current_trust(),
                 std::collections::HashMap::new(),
+                Default::default(),
             ),
             &tasks,
         )

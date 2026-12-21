@@ -118,8 +118,6 @@ pub(crate) enum MihomoType {
     Prefixes,
     /// A name from a fixed set, in any case; the function says whether it is one.
     Name(fn(&str) -> bool),
-    /// Not a key of mihomo's.
-    Absent,
 }
 
 impl MihomoType {
@@ -310,7 +308,6 @@ impl<'a> Fields<'a> {
         };
         match expected {
             MihomoType::Plain => true,
-            MihomoType::Absent => false,
             MihomoType::Int(min, max) => !may_read_as_int(value, min, max),
             MihomoType::Ints(min, max) => list(&|item| may_read_as_int(item, min, max)),
             MihomoType::Prefixes => list(&reads_as_prefix),
@@ -512,8 +509,8 @@ impl<'a> Fields<'a> {
             Value::String(text) => {
                 return base64::engine::general_purpose::STANDARD
                     .decode(text)
-                    .map_err(|_| {
-                        ConfigError::new(format!("'{}': invalid base64", self.name(key)))
+                    .map_err(|err| {
+                        ConfigError::new(format!("try decode '{key}' by base64 error: {err}"))
                     });
             }
             Value::Array(items) => items.iter().collect(),

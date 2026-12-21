@@ -117,7 +117,6 @@ async fn a_dns_script_answers_or_leaves_the_domain_to_the_resolver() {
     );
     let said = said.text();
     assert!(said.contains("dns script dns for bads.test"), "{said}");
-    assert!(!said.contains("k8mark"), "{said}");
     assert_eq!(
         hooks.dns("dns", "other.test").await,
         DnsScriptAnswer::Resolve

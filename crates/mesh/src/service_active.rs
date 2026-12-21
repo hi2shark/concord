@@ -5,7 +5,6 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use concord_common::Outbound;
 use concord_common::mesh::{MeshClaims, NameClaim};
 use concord_common::sync::lock;
 
@@ -15,15 +14,6 @@ use crate::tailnet::Snapshot;
 impl Mesh {
     pub fn link_changed(&self) {
         self.inner.active.load().link_changed(&*self.platform);
-    }
-
-    pub fn outbound(self: &Arc<Self>) -> Arc<dyn Outbound> {
-        let config = lock(&self.inner.current)
-            .spec
-            .as_ref()
-            .map(|spec| spec.mesh_config().clone())
-            .unwrap_or_default();
-        self.outbound_for((**self.inner.active.load()).clone(), &config)
     }
 
     pub fn snapshot(&self) -> Arc<Snapshot> {

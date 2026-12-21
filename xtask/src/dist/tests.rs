@@ -465,3 +465,22 @@ fn arguments_are_read_and_unknown_ones_refused() {
     assert!(args(&["--target", "t", "--out", "o", "--remap", "/a=b c"]).is_err());
     assert!(args(&["--target", "t", "--out", "o", "--remap", "/a\u{1f}=b"]).is_err());
 }
+
+#[test]
+fn only_linux_musl_distributions_select_jemalloc() {
+    for (target, expected) in [
+        ("aarch64-unknown-linux-musl", true),
+        ("x86_64-unknown-linux-musl", true),
+        ("aarch64-unknown-linux-gnu", false),
+        ("x86_64-unknown-linux-gnu", false),
+    ] {
+        let command = build_command(Path::new("."), target, "desktop", &[], None);
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(
+            args.windows(2)
+                .any(|pair| pair == ["--features", "jemalloc"]),
+            expected,
+            "{target}"
+        );
+    }
+}

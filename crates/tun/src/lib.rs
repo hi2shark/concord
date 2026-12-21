@@ -9,7 +9,7 @@ mod redirect;
 pub mod route;
 mod runner;
 mod stack;
-#[cfg(target_os = "linux")]
+#[cfg(linux_host)]
 mod vnet;
 #[cfg(windows)]
 mod wintun;
@@ -20,12 +20,10 @@ pub mod testing;
 
 pub use device::{Device, TunDevice};
 pub use dns::{DnsHijack, DnsMatcher, DnsRuleError};
-pub use options::{IdRange, Prefix, TunOptions};
-#[cfg(target_os = "linux")]
-pub use redirect::remove_stale_redirect;
+pub use options::{IdRange, Prefix, StackLimits, TcpBufferCeilings, TunOptions};
 pub use redirect::{
-    AddressSets, Backend, Marks, REDIRECT_OFF, Redirect, RedirectOptions, Refusal,
-    redirect_backend, settle,
+    AUTO_REDIRECT, AddressSets, Backend, Marks, REDIRECT_OFF, Redirect, RedirectOptions, Refusal,
+    redirect_backend, remove_stale_redirect, settle,
 };
 pub use runner::{
     DeviceSource, Finished, SelfExclusion, StackExit, StartError, StartStep, Starting, TunDeps,

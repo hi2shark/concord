@@ -37,6 +37,9 @@ pub struct ResolverDeps {
     pub sock_opts: SockOpts,
     pub ipv6: bool,
     pub store_fake_ip: bool,
+    /// Answers each group caches where the profile sets no `cache-max-size`; unset keeps the
+    /// resolver's own.
+    pub cache_entries: Option<std::num::NonZeroUsize>,
     /// Where the resolver's queries, connection drivers and QUIC endpoints run.
     pub tasks: concord_common::Tasks,
     pub scripts: Arc<dyn concord_common::scripts::ScriptHooks>,
@@ -60,6 +63,7 @@ impl ResolverDeps {
             sock_opts: self.sock_opts.clone(),
             ipv6: self.ipv6,
             store_fake_ip: false,
+            cache_entries: self.cache_entries,
             tasks: self.tasks.clone(),
             scripts: self.scripts.clone(),
             mesh: None,
@@ -168,14 +172,6 @@ impl Resolver {
 
     pub fn is_fake_ip(&self, ip: IpAddr) -> bool {
         self.enhancer.fake_ip_enabled() && self.enhancer.pools().any(|pool| pool.is_fake(ip))
-    }
-
-    pub fn is_exist_fake_ip(&self, ip: IpAddr) -> bool {
-        self.enhancer.fake_ip_enabled() && self.enhancer.pools().any(|pool| pool.exists(ip))
-    }
-
-    pub fn is_fake_broadcast_ip(&self, ip: IpAddr) -> bool {
-        self.enhancer.fake_ip_enabled() && self.enhancer.pools().any(|pool| pool.is_broadcast(ip))
     }
 
     pub fn fake_ip_reverse(&self, ip: IpAddr) -> Option<Host> {

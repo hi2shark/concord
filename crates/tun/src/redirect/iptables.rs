@@ -49,7 +49,7 @@ pub(crate) fn found() -> bool {
     FAMILIES.into_iter().any(installed_for_family)
 }
 
-/// Removes the rules of a run that was killed. Only for the holder of the namespace's lease.
+/// Removes the rules of a run that was killed.
 pub(crate) async fn sweep() -> io::Result<()> {
     let mut outcome = Ok(());
     for family in FAMILIES {

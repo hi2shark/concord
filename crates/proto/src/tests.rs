@@ -172,15 +172,57 @@ fn an_error_object_has_the_documented_shape() {
 #[test]
 fn payloads_follow_the_conventions() {
     let params: ConfigApplyParams = serde_json::from_value(json!({
-        "profile": {"path": "p.yaml"},
-        "overlay": {"mode": "global"},
-        "selection": {"G": "a"},
-        "options": {"testUrl": "u", "future": 1},
+        "source": {"whole": {
+            "path": "p.yaml",
+            "selection": {"G": "a"},
+            "options": {"testUrl": "u", "future": 1},
+        }},
         "unknownField": true
     }))
     .unwrap();
-    assert_eq!(params.options.test_url, "u");
-    assert_eq!(params.profile.unwrap().path, "p.yaml");
+    let ApplySource::Whole { path, setup } = params.source else {
+        panic!("a whole source");
+    };
+    assert_eq!(
+        (path.as_str(), setup.options.test_url.as_str()),
+        ("p.yaml", "u")
+    );
+    let replay: ConfigApplyParams = serde_json::from_value(json!({
+        "source": {"replay": {"platform": {"secret": "s"}}}
+    }))
+    .unwrap();
+    assert!(matches!(
+        replay.source,
+        ApplySource::Replay(ReplaySource {
+            platform: PlatformInput {
+                secret: Some(_),
+                ..
+            },
+            legacy: None
+        })
+    ));
+    for (field, value) in [
+        ("selection", json!({})),
+        ("options", json!({})),
+        ("host", json!({})),
+        ("tailscaleInbound", json!({})),
+    ] {
+        let mut replay = json!({"platform": {}});
+        replay[field] = value;
+        let refused = serde_json::from_value::<ConfigApplyParams>(json!({
+            "source": {"replay": replay}
+        }));
+        assert!(refused.is_err(), "a replay takes no {field}, empty or not");
+    }
+    let legacy_host = serde_json::from_value::<ConfigApplyParams>(json!({
+        "source": {"replay": {"legacy": {"host": {"secret": "old"}}}}
+    }));
+    assert!(
+        legacy_host.is_err(),
+        "a legacy setup carries no credentials"
+    );
+    let sourceless = serde_json::from_value::<ConfigApplyParams>(json!({"selection": {}}));
+    assert!(sourceless.is_err(), "an apply names its source");
 
     let missing = serde_json::from_value::<CoreInitParams>(json!({"sdkInt": 3}));
     assert!(missing.unwrap_err().to_string().contains("home"));

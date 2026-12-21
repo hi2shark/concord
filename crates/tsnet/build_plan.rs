@@ -122,8 +122,10 @@ pub struct GoTarget {
     pub arm: Option<&'static str>,
 }
 
-pub fn go_target(os: &str, arch: &str) -> Option<GoTarget> {
+pub fn go_target(os: &str, env: &str, arch: &str) -> Option<GoTarget> {
     let os = match os {
+        // Go has no HarmonyOS port, and its Linux one assumes glibc or musl's ABI.
+        _ if env == "ohos" => return None,
         "macos" => "darwin",
         "windows" => "windows",
         "linux" => "linux",
@@ -312,6 +314,11 @@ pub fn go_environment(
     }
     if let Some(arm) = target.arm {
         set("GOARM", arm.into());
+    }
+    // go holds its own code to GOAMD64=v1, but cgo's C compiler takes its distribution's default.
+    // `-O2 -g` is what go uses when the variable is unset.
+    if (target.os, target.arch) == ("linux", "amd64") {
+        set("CGO_CFLAGS", "-march=x86-64 -O2 -g".into());
     }
     if let Some(flags) = &compiler.link_flags {
         set("CGO_LDFLAGS", flags.into());

@@ -1,17 +1,19 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use concord_common::addr::unmap_socket;
 use concord_common::{
     BoxStream, CoreError, RawSocket, SockOpts, SocketFactory, io_error, ip4p_target,
 };
 use concord_platform::{
-    IcmpSocket, Platform, bind_to_interface, enable_tfo, grow_udp_buffers, icmp_echo_socket,
-    is_global_unicast, mptcp_protocol, prepare_udp_socket, raw_socket_of, set_routing_mark,
-    with_foreign_socket,
+    IcmpSocket, KEEP_ALIVE_IDLE, KEEP_ALIVE_INTERVAL, Platform, Protection, UDP_BUFFER,
+    bind_to_interface, enable_tfo, grow_udp_buffers, icmp_echo_socket, is_global_unicast,
+    mptcp_protocol, prepare_udp_socket, raw_socket_of, set_routing_mark, with_foreign_socket,
 };
 use socket2::{Domain, Protocol, Socket, TcpKeepalive, Type};
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
@@ -23,7 +25,6 @@ use crate::held::Held;
 const ANY_GLOBAL_V4: IpAddr = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
 const ANY_GLOBAL_V6: IpAddr = IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 0x1111));
 
-const DEFAULT_KEEP_ALIVE: Duration = Duration::from_secs(15);
 const LISTEN_BACKLOG: i32 = i32::MAX;
 
 /// A socket with no one peer is routed as for a global address of its family, unless the address
@@ -43,14 +44,15 @@ pub fn duplicate_tcp_std(stream: &TcpStream) -> io::Result<std::net::TcpStream> 
 }
 
 /// The one place an outbound socket is created, so no path can skip the
-/// descriptor-pressure gate, `protect`, or the interface binding. A socket the platform cannot
-/// protect yet is held until `protect_held`.
+/// descriptor-pressure gate, `protect`, or the interface binding. A socket the platform refuses
+/// is not used, and one whose protection it defers is held until `protect_held`.
 pub struct Sockets {
     platform: Arc<dyn Platform>,
     held: Arc<Held>,
     auto_detect_interface: AtomicBool,
     forced_mark: AtomicU32,
     ip4p: AtomicBool,
+    udp_buffer: usize,
 }
 
 fn domain_of(ip: IpAddr) -> Domain {
@@ -60,9 +62,9 @@ fn domain_of(ip: IpAddr) -> Domain {
     }
 }
 
-fn keep_alive(secs: u32) -> Duration {
+fn keep_alive(secs: u32, default: Duration) -> Duration {
     if secs == 0 {
-        DEFAULT_KEEP_ALIVE
+        default
     } else {
         Duration::from_secs(u64::from(secs))
     }
@@ -76,7 +78,15 @@ impl Sockets {
             auto_detect_interface: AtomicBool::new(false),
             forced_mark: AtomicU32::new(0),
             ip4p: AtomicBool::new(false),
+            udp_buffer: UDP_BUFFER,
         }
+    }
+
+    /// The send and receive buffer asked for on a socket that carries a tunnel, where the host
+    /// names one.
+    pub fn with_udp_buffer(mut self, bytes: Option<NonZeroUsize>) -> Self {
+        self.udp_buffer = bytes.map_or(UDP_BUFFER, NonZeroUsize::get);
+        self
     }
 
     pub fn platform(&self) -> &Arc<dyn Platform> {
@@ -201,7 +211,9 @@ impl Sockets {
     }
 
     fn route(&self, socket: &Socket, opts: &SockOpts, dest: IpAddr) -> io::Result<()> {
-        self.held.guard(&*self.platform, raw_socket_of(socket));
+        if self.held.guard(&*self.platform, raw_socket_of(socket)) == Protection::Refused {
+            return Err(io_error("the host did not keep the socket out of its VPN"));
+        }
         if let Some((name, index)) = self.resolve_interface(opts, dest)? {
             bind_to_interface(socket, &name, index, dest.is_ipv6())?;
         }
@@ -227,8 +239,11 @@ impl Sockets {
             socket.set_keepalive(false)?;
         } else {
             let params = TcpKeepalive::new()
-                .with_time(keep_alive(opts.keep_alive_idle_secs))
-                .with_interval(keep_alive(opts.keep_alive_interval_secs));
+                .with_time(keep_alive(opts.keep_alive_idle_secs, KEEP_ALIVE_IDLE))
+                .with_interval(keep_alive(
+                    opts.keep_alive_interval_secs,
+                    KEEP_ALIVE_INTERVAL,
+                ));
             socket.set_tcp_keepalive(&params)?;
         }
         if opts.tfo
@@ -282,15 +297,6 @@ impl EchoRequest {
             && u16::from_be_bytes([seq0, seq1]) == self.sequence
             && (!identifier_kept || u16::from_be_bytes([id0, id1]) == self.identifier)
     }
-}
-
-fn unmapped(addr: SocketAddr) -> SocketAddr {
-    if let SocketAddr::V6(v6) = addr
-        && let Some(ip) = v6.ip().to_ipv4_mapped()
-    {
-        return SocketAddr::new(ip.into(), v6.port());
-    }
-    addr
 }
 
 fn bind_within_family(socket: &Socket, local: SocketAddr) -> io::Result<()> {
@@ -349,7 +355,7 @@ impl SocketFactory for Sockets {
         self.route(&socket, opts, peer)?;
         prepare_udp_socket(&socket)?;
         if opts.tunnel_udp_buffers {
-            grow_udp_buffers(&socket);
+            grow_udp_buffers(&socket, self.udp_buffer);
         }
         let any = match peer {
             IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
@@ -361,13 +367,13 @@ impl SocketFactory for Sockets {
     }
 
     fn bind_udp_at(&self, local: SocketAddr, opts: &SockOpts) -> io::Result<UdpSocket> {
-        let local = unmapped(local);
+        let local = unmap_socket(local);
         self.check_pressure()?;
         let socket = Socket::new(domain_of(local.ip()), Type::DGRAM, Some(Protocol::UDP))?;
         self.route(&socket, opts, route_as(local))?;
         prepare_udp_socket(&socket)?;
         if opts.tunnel_udp_buffers {
-            grow_udp_buffers(&socket);
+            grow_udp_buffers(&socket, self.udp_buffer);
         }
         bind_within_family(&socket, local)?;
         socket.set_nonblocking(true)?;
@@ -380,7 +386,7 @@ impl SocketFactory for Sockets {
         shared: bool,
         opts: &SockOpts,
     ) -> io::Result<TcpListener> {
-        let local = unmapped(local);
+        let local = unmap_socket(local);
         self.check_pressure()?;
         let socket = Socket::new(domain_of(local.ip()), Type::STREAM, Some(Protocol::TCP))?;
         self.route(&socket, opts, route_as(local))?;
@@ -475,7 +481,7 @@ mod tests {
 
     use super::*;
 
-    use crate::test_support::{FakePlatform, loopback_listener};
+    use crate::test_support::{FakePlatform, loopback_listener, loopback_udp};
     use concord_common::sync::lock;
 
     fn sockets(platform: &Arc<FakePlatform>) -> Sockets {
@@ -490,6 +496,29 @@ mod tests {
             .unwrap();
         assert_ne!(socket.local_addr().unwrap().port(), 0);
         assert_eq!(lock(&platform.protected).len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_tunnel_socket_asks_for_the_buffer_it_was_given() {
+        let factory = sockets(&Arc::new(FakePlatform::default()))
+            .with_udp_buffer(std::num::NonZeroUsize::new(32 << 10));
+        let opts = SockOpts {
+            tunnel_udp_buffers: true,
+            ..SockOpts::default()
+        };
+        let dialed = factory
+            .bind_udp("127.0.0.1".parse().unwrap(), &opts)
+            .unwrap();
+        let bound = factory
+            .bind_udp_at("127.0.0.1:0".parse().unwrap(), &opts)
+            .unwrap();
+        for socket in [&dialed, &bound] {
+            let socket = socket2::SockRef::from(socket);
+            // Linux reports twice what was asked for.
+            assert!(socket.recv_buffer_size().unwrap() <= 64 << 10);
+            assert!(socket.send_buffer_size().unwrap() <= 64 << 10);
+        }
     }
 
     #[tokio::test]
@@ -523,17 +552,6 @@ mod tests {
             dialed.unwrap();
             accepted.unwrap();
         }
-    }
-
-    #[test]
-    fn a_scoped_link_local_address_is_bound_as_given() {
-        let scoped = SocketAddr::V6(std::net::SocketAddrV6::new(
-            "fe80::1".parse().unwrap(),
-            11010,
-            7,
-            3,
-        ));
-        assert_eq!(unmapped(scoped), scoped);
     }
 
     #[tokio::test]
@@ -719,6 +737,61 @@ mod tests {
         assert!(!lock(&platform.protected).is_empty());
     }
 
+    #[tokio::test]
+    async fn a_socket_the_platform_refuses_reaches_no_caller() {
+        let platform = Arc::new(FakePlatform::default());
+        platform.deny.store(true, Ordering::SeqCst);
+        let factory = sockets(&platform);
+        let opts = SockOpts::default();
+        let fast = SockOpts {
+            tfo: true,
+            ..SockOpts::default()
+        };
+        let (listener, addr) = loopback_listener().await;
+        let local: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let foreign = loopback_udp().await;
+        let answers = [
+            ("tcp", factory.connect_tcp(addr, &opts).await.err()),
+            ("stream", factory.connect_stream(addr, &opts).await.err()),
+            ("fast open", factory.connect_stream(addr, &fast).await.err()),
+            ("udp", factory.bind_udp(addr.ip(), &opts).err()),
+            ("udp port", factory.bind_udp_at(local, &opts).err()),
+            ("listener", factory.listen_tcp(local, false, &opts).err()),
+            (
+                "foreign",
+                factory
+                    .prepare_foreign(raw_socket_of(&foreign), false, None, &opts)
+                    .err(),
+            ),
+        ];
+        for (entry, err) in answers {
+            let err = err.unwrap_or_else(|| panic!("{entry}: the socket was used"));
+            assert!(err.to_string().contains("out of its VPN"), "{entry}: {err}");
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let request = echo_request(8, 9, 3);
+            let ping = factory.ping(addr.ip(), &request, &opts, Duration::from_secs(1));
+            let err = ping.await.unwrap_err();
+            assert!(err.to_string().contains("out of its VPN"), "ping: {err}");
+        }
+        let accepted = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
+        assert!(accepted.is_err(), "a refused dial reached the peer");
+    }
+
+    #[tokio::test]
+    async fn a_socket_whose_protection_is_deferred_is_used() {
+        let platform = Arc::new(FakePlatform::default());
+        platform.refuse.store(true, Ordering::SeqCst);
+        let factory = sockets(&platform);
+        let (listener, addr) = loopback_listener().await;
+        let opts = SockOpts::default();
+        let (dialed, accepted) = tokio::join!(factory.connect_tcp(addr, &opts), listener.accept());
+        dialed.unwrap();
+        accepted.unwrap();
+        factory.bind_udp(addr.ip(), &opts).unwrap();
+    }
+
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_socket_refused_before_the_vpn_is_protected_when_it_comes_up() {
@@ -835,11 +908,44 @@ mod tests {
         };
         let stream = sockets(&platform).connect_tcp(addr, &opts).await.unwrap();
         assert!(stream.nodelay().unwrap());
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let socket = socket2::SockRef::from(&stream);
+            assert_eq!(
+                socket.tcp_keepalive_time().unwrap(),
+                Duration::from_secs(30)
+            );
+            assert_eq!(
+                socket.tcp_keepalive_interval().unwrap(),
+                Duration::from_secs(10)
+            );
+        }
         let quiet = SockOpts {
             disable_keep_alive: true,
             ..SockOpts::default()
         };
         sockets(&platform).connect_tcp(addr, &quiet).await.unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn keep_alive_unset_or_zero_takes_five_minutes_idle_and_75_s_between_probes() {
+        let platform = Arc::new(FakePlatform::default());
+        let (_listener, addr) = loopback_listener().await;
+        let stream = sockets(&platform)
+            .connect_tcp(addr, &SockOpts::default())
+            .await
+            .unwrap();
+        let socket = socket2::SockRef::from(&stream);
+        assert!(socket.keepalive().unwrap());
+        assert_eq!(
+            socket.tcp_keepalive_time().unwrap(),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            socket.tcp_keepalive_interval().unwrap(),
+            Duration::from_secs(75)
+        );
     }
 
     #[tokio::test]

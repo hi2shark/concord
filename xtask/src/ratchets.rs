@@ -1,8 +1,8 @@
 //! Sizes recorded in `xtask/ratchets.txt`: non-test files longer than `FILE_LINES`, non-test
-//! functions longer than `FN_LINES`, and each crate's count of `Result<_, String>` in non-test
+//! functions longer than `FN_LINES`, and each crate's counts of `Result<_, String>` and of [`TestOnly`] in non-test
 //! code. A new offender fails, and a recorded one must match its entry exactly, so every change
 //! in size is written down in the same commit. A recorded file or function may grow only with a
-//! `raised from <old>: <reason>` note on its line; a `String` count may only go down.
+//! `raised from <old>: <reason>` note on its line; a count may only go down.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -15,23 +15,35 @@ const FILE: &str = "xtask/ratchets.txt";
 const ROOTS: &[&str] = &["crates", "bins", "tools"];
 const FILE_LINES: usize = 800;
 const FN_LINES: usize = 120;
+const TEST_FEATURES: &[&str] = &["test-support", "testing", "fuzzing"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Kind {
     FileLines,
     FnLines,
     StringErrors,
+    TestOnly,
 }
 
 impl Kind {
-    const ALL: [Kind; 3] = [Kind::FileLines, Kind::FnLines, Kind::StringErrors];
+    const ALL: [Kind; 4] = [
+        Kind::FileLines,
+        Kind::FnLines,
+        Kind::StringErrors,
+        Kind::TestOnly,
+    ];
 
     fn name(self) -> &'static str {
         match self {
             Kind::FileLines => "file-lines",
             Kind::FnLines => "fn-lines",
             Kind::StringErrors => "string-errors",
+            Kind::TestOnly => "test-only",
         }
+    }
+
+    fn is_count(self) -> bool {
+        matches!(self, Kind::StringErrors | Kind::TestOnly)
     }
 
     fn parse(name: &str) -> Option<Kind> {
@@ -43,7 +55,7 @@ impl Kind {
         match self {
             Kind::FileLines => FILE_LINES,
             Kind::FnLines => FN_LINES,
-            Kind::StringErrors => 0,
+            Kind::StringErrors | Kind::TestOnly => 0,
         }
     }
 }
@@ -106,8 +118,8 @@ fn parse(text: &str) -> Result<Recorded, String> {
         let (Some(kind), Ok(value)) = (Kind::parse(kind), value.parse()) else {
             return Err(at("expected `<kind> <key> <number>`"));
         };
-        if raised.is_some() && kind == Kind::StringErrors {
-            return Err(at("a `Result<_, String>` count may only go down"));
+        if raised.is_some() && kind.is_count() {
+            return Err(at("a count may only go down"));
         }
         if table
             .insert((kind, key.to_string()), Entry { value, raised })
@@ -141,7 +153,7 @@ fn regenerated(recorded: &Recorded, measured: &Table) -> Recorded {
         .iter()
         .map(|(key, &value)| {
             let raised = match recorded.get(key) {
-                Some(entry) if key.0 != Kind::StringErrors && value > entry.value => Some(Raise {
+                Some(entry) if !key.0.is_count() && value > entry.value => Some(Raise {
                     from: entry
                         .raised
                         .as_ref()
@@ -166,6 +178,11 @@ fn compare(recorded: &Recorded, measured: &Table) -> Vec<String> {
                     Kind::StringErrors => format!(
                         "{key}: {now} `Result<_, String>` in non-test code; use a typed error"
                     ),
+                    Kind::TestOnly => format!(
+                        "{key}: {now} items, fields or statements compiled only for tests in \
+                         non-test files; test through what the code already shows, or move the \
+                         helper into a test module"
+                    ),
                     _ => format!(
                         "{key}: {now} lines, over the {} limit of {limit}; split it",
                         kind.name()
@@ -179,6 +196,10 @@ fn compare(recorded: &Recorded, measured: &Table) -> Vec<String> {
             problems.push(match kind {
                 Kind::StringErrors => format!(
                     "{key}: `Result<_, String>` count grew from {was} to {now}; it may only go down"
+                ),
+                Kind::TestOnly => format!(
+                    "{key}: test-only code in non-test files grew from {was} to {now}; it may \
+                     only go down"
                 ),
                 _ => format!(
                     "{key}: {} grew from {was} to {now}; shrink it, or write `{now} {RAISED}{}: \
@@ -266,11 +287,13 @@ fn measure(root: &Path) -> Result<Table, String> {
                 .entry((Kind::StringErrors, crate_of(&name)))
                 .or_default() += sizes.string_errors;
         }
+        let mut hooks = TestOnly::default();
+        hooks.visit_file(&parsed);
+        if hooks.0 > 0 {
+            *table.entry((Kind::TestOnly, crate_of(&name))).or_default() += hooks.0;
+        }
     }
-    table.retain(|(kind, _), value| match kind {
-        Kind::StringErrors => true,
-        _ => *value > kind.limit(),
-    });
+    table.retain(|(kind, _), value| kind.is_count() || *value > kind.limit());
     Ok(table)
 }
 
@@ -328,6 +351,72 @@ fn mentions_test(meta: &syn::meta::ParseNestedMeta<'_>) -> bool {
     }
     let _ = meta.parse_nested_meta(|_| Ok(()));
     false
+}
+
+/// Each attribute in a non-test file that gates code on [`holds_only_in_tests`], and each such `cfg!`. A test module
+/// is where that code belongs and an import follows from its user, so neither counts.
+#[derive(Default)]
+struct TestOnly(usize);
+
+fn gates_on_tests(attr: &syn::Attribute) -> bool {
+    attr.path().is_ident("cfg")
+        && attr
+            .parse_args::<syn::Meta>()
+            .is_ok_and(|meta| holds_only_in_tests(&meta))
+}
+
+/// `any(test, windows)` is code a platform runs, so an `any` counts only when each of its branches does.
+fn holds_only_in_tests(meta: &syn::Meta) -> bool {
+    match meta {
+        syn::Meta::Path(path) => path.is_ident("test"),
+        syn::Meta::NameValue(pair) => {
+            pair.path.is_ident("feature")
+                && matches!(&pair.value, syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(name), ..
+                }) if TEST_FEATURES.contains(&name.value().as_str()))
+        }
+        syn::Meta::List(list) => {
+            let Ok(args) = list.parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            ) else {
+                return false;
+            };
+            if list.path.is_ident("all") {
+                args.iter().any(holds_only_in_tests)
+            } else if list.path.is_ident("any") {
+                !args.is_empty() && args.iter().all(holds_only_in_tests)
+            } else {
+                false
+            }
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for TestOnly {
+    fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
+        if gates_on_tests(attr) {
+            self.0 += 1;
+        }
+    }
+
+    fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+        if !item.attrs.iter().any(gates_on_tests) {
+            visit::visit_item_mod(self, item);
+        }
+    }
+
+    fn visit_item_use(&mut self, _: &'ast syn::ItemUse) {}
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        if mac.path.is_ident("cfg")
+            && mac
+                .parse_body::<syn::Meta>()
+                .is_ok_and(|meta| holds_only_in_tests(&meta))
+        {
+            self.0 += 1;
+        }
+        visit::visit_macro(self, mac);
+    }
 }
 
 fn span_lines(start: proc_macro2::Span, end: proc_macro2::Span) -> usize {
@@ -507,6 +596,28 @@ mod tests {
     }
 
     #[test]
+    fn code_only_tests_compile_counts_outside_test_modules_and_imports() {
+        let mut found = TestOnly::default();
+        found.visit_file(
+            &syn::parse_file(
+                "struct S {\n    #[cfg(test)]\n    hook: u8,\n}\n\
+                 impl S {\n    #[cfg(all(test, unix))]\n    fn a() {}\n\
+                 #[cfg(any(test, feature = \"test-support\"))]\n    fn b() {}\n\
+                 #[cfg(any(test, windows))]\n    fn c() {}\n\
+                 #[cfg(not(test))]\n    fn d() {}\n\
+                 #[cfg(feature = \"server\")]\n    fn e() {}\n\
+                 fn f() {\n        #[cfg(test)]\n        count();\n        \
+                 if cfg!(test) {}\n    }\n}\n\
+                 #[cfg(test)]\nuse std::cell::Cell;\n\
+                 #[cfg(test)]\nmod tests {\n    #[cfg(test)]\n    fn g() {}\n}\n\
+                 #[cfg(feature = \"testing\")]\nmod testing;\n",
+            )
+            .unwrap(),
+        );
+        assert_eq!(found.0, 5);
+    }
+
+    #[test]
     fn only_a_string_error_counts() {
         let found = sizes(
             "fn a() -> Result<u8, String> { Ok(1) }\nfn b() -> io::Result<u8> { Ok(1) }\n\
@@ -672,5 +783,6 @@ mod tests {
         assert!(parse("fn-lines a.rs\n").is_err());
         assert!(parse("file-lines a.rs 900 raised from x: why\n").is_err());
         assert!(parse("string-errors crates/a 3 raised from 2: why\n").is_err());
+        assert!(parse("test-only crates/a 3 raised from 2: why\n").is_err());
     }
 }

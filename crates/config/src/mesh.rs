@@ -35,10 +35,13 @@ pub struct TailscaleMesh {
 
 impl MeshConfig {
     pub fn read(map: &Map) -> Result<MeshConfig> {
+        let joins = Self::joins(map)?;
         let mut f = Fields::new(map, "mesh", false);
         let tailscale = match f.sub("tailscale")? {
-            Some(mut fields) => TailscaleMesh::read(&mut fields)?,
-            // Omitted, empty, or null `tailscale:` defaults `enable` to false and does not join.
+            Some(mut fields) => {
+                let mesh = TailscaleMesh::read(&mut fields)?;
+                joins.then_some(mesh)
+            }
             None => None,
         };
         let inbound = map
@@ -47,6 +50,15 @@ impl MeshConfig {
             .cloned()
             .unwrap_or_default();
         Ok(MeshConfig { tailscale, inbound })
+    }
+
+    /// Whether `mesh` joins the tailnet, from `enable` alone, so that a field a patch has yet to
+    /// resolve leaves the answer as written. Omitted, empty or null `tailscale:` does not join.
+    pub(crate) fn joins(map: &Map) -> Result<bool> {
+        match Fields::new(map, "mesh", false).sub("tailscale")? {
+            Some(mut fields) => fields.boolean("enable"),
+            None => Ok(false),
+        }
     }
 
     pub fn inbound_ports(&self) -> Result<InboundPorts> {
@@ -145,8 +157,7 @@ fn names_a_server(url: &str) -> bool {
 }
 
 impl TailscaleMesh {
-    fn read(f: &mut Fields<'_>) -> Result<Option<TailscaleMesh>> {
-        let enable = f.boolean("enable")?;
+    fn read(f: &mut Fields<'_>) -> Result<TailscaleMesh> {
         let mesh = TailscaleMesh {
             hostname: f.string("hostname")?,
             auth_key: f.string("auth-key")?,
@@ -179,7 +190,7 @@ impl TailscaleMesh {
                 "'mesh.tailscale.dialer-proxy' cannot be TAILSCALE: the tailnet cannot carry itself",
             ));
         }
-        Ok(enable.then_some(mesh))
+        Ok(mesh)
     }
 }
 

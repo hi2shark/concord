@@ -1,5 +1,5 @@
 #![cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
+    not(any(linux_host, target_os = "android")),
     allow(
         dead_code,
         reason = "only the parsers run on hosts without /proc/net/route"

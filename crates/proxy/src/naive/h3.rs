@@ -41,7 +41,7 @@ pub(super) fn link(
         server: concord_common::Address::new(&opts.server, opts.port),
         server_name: Some(server_name),
         crypto,
-        transport: LinkTransport::Fixed(transport(opts)?),
+        transport: LinkTransport::Fixed(transport(opts, ctx.quic_windows)?),
         obfs: ObfsSpec::None,
         hop: None,
         tasks: ctx.tasks.clone(),
@@ -51,7 +51,10 @@ pub(super) fn link(
 
 /// cronet-go's QUIC windows and congestion control (`naive_client.go:399-408`); Cubic when unset,
 /// as Chromium builds it.
-fn transport(opts: &NaiveOpts) -> Result<Arc<quinn::TransportConfig>, BuildError> {
+fn transport(
+    opts: &NaiveOpts,
+    limit: Option<concord_common::QuicWindowLimit>,
+) -> Result<Arc<quinn::TransportConfig>, BuildError> {
     let congestion: Option<Arc<dyn ControllerFactory + Send + Sync>> =
         match opts.quic_congestion_control.as_str() {
             "" | "cubic" => None,
@@ -76,6 +79,7 @@ fn transport(opts: &NaiveOpts) -> Result<Arc<quinn::TransportConfig>, BuildError
         initial_mtu: None,
         mtu_discovery_upper_bound: None,
         congestion,
+        limit,
     }
     .build())
 }

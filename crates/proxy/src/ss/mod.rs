@@ -187,6 +187,9 @@ pub(crate) fn build(
         return legacy::build(def, opts, ctx);
     }
     let kind = parse_method(&opts.cipher)?;
+    if opts.password.is_empty() && !kind.is_none() && !kind.is_aead_2022() {
+        return Err(BuildError::invalid("missing password"));
+    }
     let key = SsKey::new(kind, &opts.password)?;
     if !key.identity_keys().is_empty()
         && matches!(
@@ -230,5 +233,77 @@ fn uot_version(opts: &SsOpts) -> Result<u8, BuildError> {
             "ss {} unknown udp over tcp protocol version: {other}",
             opts.server
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use concord_config::proxy::ProxyKind;
+    use concord_config::{Capabilities, ProxyParse, parse_proxy};
+    use concord_tls::TrustStore;
+    use serde_json::json;
+
+    use super::*;
+
+    fn built(cipher: &str, password: &str) -> Result<(), String> {
+        let node = json!({
+            "name": "n", "type": "ss", "server": "127.0.0.1", "port": 8388,
+            "cipher": cipher, "password": password,
+        });
+        let Some(map) = node.as_object() else {
+            unreachable!()
+        };
+        let Ok(ProxyParse::Ok(def)) = parse_proxy(map, &Capabilities::full()) else {
+            panic!("{cipher} did not parse");
+        };
+        let ProxyKind::Ss(opts) = &def.kind else {
+            unreachable!()
+        };
+        let ctx = BuildCtx::new(
+            TrustStore::new(b"", Vec::new()),
+            crate::testing::test_tasks(),
+        );
+        build(&def, opts, &ctx)
+            .map(drop)
+            .map_err(|err| err.to_string())
+    }
+
+    #[test]
+    fn a_password_derived_cipher_refuses_an_empty_password_as_mihomo_does() {
+        for cipher in [
+            "aes-128-gcm",
+            "aes-256-gcm",
+            "aes-128-ccm",
+            "aes-256-ccm",
+            "aes-128-gcm-siv",
+            "aes-256-gcm-siv",
+            "chacha20-ietf-poly1305",
+            "xchacha20-ietf-poly1305",
+            "aes-128-ctr",
+            "aes-192-ctr",
+            "aes-256-ctr",
+            "aes-128-cfb",
+            "aes-192-cfb",
+            "aes-256-cfb",
+            "rc4-md5",
+            "chacha20-ietf",
+            "chacha20",
+            "xchacha20",
+        ] {
+            assert_eq!(
+                built(cipher, ""),
+                Err("missing password".into()),
+                "{cipher}"
+            );
+            assert_eq!(built(cipher, "p"), Ok(()), "{cipher}");
+        }
+        assert_eq!(built("none", ""), Ok(()));
+        let aead_2022 = built("2022-blake3-aes-128-gcm", "");
+        assert!(
+            aead_2022
+                .as_ref()
+                .is_err_and(|err| err.starts_with("shadowsocks password: ")),
+            "{aead_2022:?}"
+        );
     }
 }

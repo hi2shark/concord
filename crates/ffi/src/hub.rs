@@ -65,6 +65,10 @@ impl MessageChannel for HostChannel {
     }
 }
 
+pub(crate) fn next_id(ids: &AtomicU64) -> u64 {
+    ids.fetch_add(1, Ordering::Relaxed) + 1
+}
+
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     lock(mutex)
 }
@@ -72,10 +76,12 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// The sessions of one core. Each is a connection of the RPC server that lives
 /// until its host closes it or its receiver reports the host gone.
 pub struct Hub {
-    handle: Handle,
-    server: Arc<Server<Control>>,
+    pub(crate) handle: Handle,
+    pub(crate) server: Arc<Server<Control>>,
     sessions: Mutex<HashMap<u64, mpsc::UnboundedSender<Incoming>>>,
-    next: AtomicU64,
+    pub(crate) next: Arc<AtomicU64>,
+    #[cfg(all(unix, feature = "listen"))]
+    pub(crate) listener: crate::listen::Listener,
 }
 
 impl Hub {
@@ -84,13 +90,15 @@ impl Hub {
             handle,
             server,
             sessions: Mutex::new(HashMap::new()),
-            next: AtomicU64::new(0),
+            next: Arc::default(),
+            #[cfg(all(unix, feature = "listen"))]
+            listener: crate::listen::Listener::default(),
         })
     }
 
     /// The id of the new session, which is never 0.
     pub fn open(self: &Arc<Self>, receiver: Box<dyn Receiver>) -> u64 {
-        let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+        let id = next_id(&self.next);
         let (input, frames) = mpsc::unbounded_channel();
         locked(&self.sessions).insert(id, input);
         notice(false, format!("session {id} opened"));

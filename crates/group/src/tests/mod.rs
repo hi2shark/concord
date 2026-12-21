@@ -2,6 +2,7 @@ mod allocations;
 mod build;
 mod delays;
 mod dialing;
+mod etag;
 mod groups;
 mod providers;
 mod public_suffix;
@@ -358,6 +359,9 @@ type Reply = Result<(u16, Vec<(String, String)>, FakeBody), FetchError>;
 pub struct FakeFetcher {
     pub replies: Mutex<HashMap<String, Reply>>,
     pub requests: Mutex<Vec<(String, Option<String>)>>,
+    pub conditions: Mutex<Vec<Option<String>>>,
+    /// Answers taken in turn before `replies`.
+    pub queued: Mutex<std::collections::VecDeque<Reply>>,
 }
 
 impl FakeFetcher {
@@ -382,6 +386,20 @@ impl FakeFetcher {
         held
     }
 
+    pub fn queue(&self, status: u16, headers: &[(&str, &str)], body: &str) {
+        let headers = headers
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        lock(&self.queued).push_back(Ok((status, headers, FakeBody::Bytes(body.into()))));
+    }
+
+    pub fn queue_held(&self, status: u16) -> Arc<Held> {
+        let held = Arc::<Held>::default();
+        lock(&self.queued).push_back(Ok((status, Vec::new(), FakeBody::Held(held.clone()))));
+        held
+    }
+
     pub fn serve_repeated(&self, url: &str, status: u16, byte: u8, len: u64) {
         lock(&self.replies).insert(
             url.to_string(),
@@ -400,7 +418,14 @@ impl Fetcher for FakeFetcher {
         use tokio::io::AsyncWriteExt as _;
 
         lock(&self.requests).push((request.url.clone(), request.via_proxy.clone()));
-        let reply = lock(&self.replies).get(&request.url).cloned();
+        let condition = request
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("if-none-match"))
+            .map(|(_, value)| value.clone());
+        lock(&self.conditions).push(condition);
+        let queued = lock(&self.queued).pop_front();
+        let reply = queued.or_else(|| lock(&self.replies).get(&request.url).cloned());
         match reply {
             Some(Ok((status, headers, FakeBody::Bytes(body)))) => {
                 sink.write_all(&body).await.map_err(FetchError::from_io)?;
@@ -613,6 +638,7 @@ impl Rig {
             factory,
             extra_builtins: Vec::new(),
             tasks,
+            etag_support: profile.general.etag_support,
         };
         let out = Outbounds::build(&mut profile.clone(), deps)?;
         Ok(Rig {

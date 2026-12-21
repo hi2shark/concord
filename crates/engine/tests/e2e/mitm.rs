@@ -823,6 +823,7 @@ async fn mitm_drops_quic_to_a_listed_host_by_name_or_fake_ip() {
     rig.engine.shutdown().await;
 }
 
+#[cfg(feature = "script")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mitm_tasks_follow_the_core_and_reach_the_network() {
     let (server, hits) = http_server(HashMap::from([

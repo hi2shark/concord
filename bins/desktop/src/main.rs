@@ -119,7 +119,7 @@ fn control(errors_to_stderr: bool, profile_controller: bool) -> Arc<Control> {
 
     let engine = Engine::new(EngineConfig {
         sink: bus.clone(),
-        android: false,
+        host: concord_engine::HostProfile::native(),
         platform: Arc::new(concord_platform::NativePlatform::new()),
     });
     Control::new(

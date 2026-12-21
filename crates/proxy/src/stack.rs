@@ -1,12 +1,15 @@
 //! The user-space IP stack a tunnel runs its connections on. What is `pub` here is what a crate
 //! that joins a network builds its own tunnel from; the rest serves the outbounds in this crate.
 
+mod buffers;
 mod direct;
 pub mod dns;
 mod egress;
 mod inbound;
 mod session;
 mod stream;
+use buffers::tcp_config;
+pub use concord_netstack::TcpBufferCeilings;
 use direct::{Direct, RxSource};
 pub use direct::{DirectRx, RxReturn};
 use egress::TxState;
@@ -27,7 +30,7 @@ use concord_common::waiters::{Ticket, Waiters, send_future};
 use concord_common::{Stream, Tasks};
 use concord_netstack::frag::Reassembler;
 use concord_netstack::wire::{IpView, L4Kind, Parsed, build_echo_reply, parse_packet, parse_udp};
-use concord_netstack::{Admit, Egress, Gather, NetReadHalf, NetWriteHalf, TcpConfig, TcpStack};
+use concord_netstack::{Admit, Egress, Gather, NetReadHalf, NetWriteHalf, TcpStack};
 use gotatun::packet::{Ip, Packet};
 use gotatun::tun::{IpSend, MtuWatcher};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -351,8 +354,12 @@ impl IpSend for StackSend {
 }
 
 impl Stack {
-    pub fn start(config: &StackConfig, tasks: &Tasks) -> Wired {
-        Stack::start_with_rx(config, tasks, None)
+    pub fn start_within(
+        config: &StackConfig,
+        buffers: Option<TcpBufferCeilings>,
+        tasks: &Tasks,
+    ) -> Wired {
+        Stack::wire(config, buffers, tasks, None)
     }
 
     pub fn start_with_rx(
@@ -360,13 +367,19 @@ impl Stack {
         tasks: &Tasks,
         direct_rx: Option<Box<dyn DirectRx>>,
     ) -> Wired {
+        Stack::wire(config, None, tasks, direct_rx)
+    }
+
+    fn wire(
+        config: &StackConfig,
+        buffers: Option<TcpBufferCeilings>,
+        tasks: &Tasks,
+        direct_rx: Option<Box<dyn DirectRx>>,
+    ) -> Wired {
         let (to_wg, from_stack) = mpsc::channel(OUTBOUND_QUEUE);
         let (to_stack, from_wg) = mpsc::channel(OUTBOUND_QUEUE);
         let mut tcp = TcpStack::new(concord_netstack::StackConfig {
-            tcp: TcpConfig {
-                mtu: config.mtu,
-                ..TcpConfig::default()
-            },
+            tcp: tcp_config(config, buffers),
             verify_tcp_checksum: true,
             ..concord_netstack::StackConfig::default()
         });
@@ -526,17 +539,6 @@ impl Stack {
             stack: self.clone(),
             port,
         }
-    }
-
-    #[cfg(test)]
-    fn bind_udp_at(self: &Arc<Self>, port: u16) -> io::Result<UdpPort> {
-        let mut inner = lock(&self.inner);
-        if inner.udp.contains_key(&port) {
-            return Err(io::Error::from(io::ErrorKind::AddrInUse));
-        }
-        inner.udp.insert(port, UdpSlot::default());
-        drop(inner);
-        Ok(self.udp_port(port))
     }
 }
 

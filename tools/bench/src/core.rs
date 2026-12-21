@@ -319,7 +319,14 @@ fn apply_params(launch: &Launch<'_>, profile: &Path) -> Value {
             overlay[key] = section.clone();
         }
     }
-    json!({"profile": {"path": profile.to_string_lossy()}, "overlay": overlay})
+    let path = profile.to_string_lossy();
+    // A baseline built before `source` reads `profile` and `overlay`; each core ignores the
+    // fields of the other.
+    json!({
+        "source": {"merged": {"path": path, "overlay": overlay}},
+        "profile": {"path": path},
+        "overlay": overlay,
+    })
 }
 
 pub struct Running {

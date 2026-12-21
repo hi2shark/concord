@@ -3,7 +3,6 @@
 //! and traffic sniffing.
 
 pub const RECORD_HEADER_LEN: usize = 5;
-pub const RECORD_TYPE_ALERT: u8 = 0x15;
 pub const RECORD_TYPE_HANDSHAKE: u8 = 0x16;
 pub const MAX_TLS_PLAINTEXT: usize = 16_384;
 pub const HANDSHAKE_HEADER_LEN: usize = 4;

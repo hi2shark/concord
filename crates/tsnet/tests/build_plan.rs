@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use build_plan::{Compiler, GoTarget};
 
 fn target(os: &str, arch: &str) -> GoTarget {
-    build_plan::go_target(os, arch).unwrap()
+    build_plan::go_target(os, "", arch).unwrap()
 }
 
 fn keys(environment: &[(String, OsString)]) -> BTreeSet<&str> {
@@ -38,8 +38,9 @@ fn each_platform_concord_ships_has_a_go_target() {
         let found = target(os, arch);
         assert_eq!((found.os, found.arch, found.arm), (go_os, go_arch, arm));
     }
-    assert_eq!(build_plan::go_target("ios", "aarch64"), None);
-    assert_eq!(build_plan::go_target("linux", "arm"), None);
+    assert_eq!(build_plan::go_target("ios", "", "aarch64"), None);
+    assert_eq!(build_plan::go_target("linux", "", "arm"), None);
+    assert_eq!(build_plan::go_target("linux", "ohos", "aarch64"), None);
 }
 
 /// Programs a build looks for, each a file made to be run, in a directory on a `PATH`.
@@ -425,6 +426,37 @@ fn an_unset_variable_stays_unset() {
         .split_whitespace()
         .collect();
     assert_eq!(keys(&environment), expected);
+}
+
+#[test]
+fn cgo_compiles_for_the_baseline_on_linux_amd64() {
+    let flags = |os, arch| {
+        let environment = build_plan::go_environment(
+            |_| None,
+            &[],
+            &target(os, arch),
+            &Compiler {
+                program: PathBuf::from("/bin/cc"),
+                command: "cc".to_string(),
+                link_flags: None,
+            },
+            Path::new("/work"),
+        );
+        let found = environment.into_iter().find(|(key, _)| key == "CGO_CFLAGS");
+        found.map(|(_, value)| value.into_string().unwrap())
+    };
+    assert_eq!(
+        flags("linux", "x86_64").as_deref(),
+        Some("-march=x86-64 -O2 -g")
+    );
+    for (os, arch) in [
+        ("linux", "aarch64"),
+        ("android", "x86_64"),
+        ("macos", "x86_64"),
+        ("windows", "x86_64"),
+    ] {
+        assert_eq!(flags(os, arch), None, "{os} {arch}");
+    }
 }
 
 #[test]

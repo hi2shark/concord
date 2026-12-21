@@ -212,15 +212,6 @@ impl Decision {
         self
     }
 
-    /// `exitName`: a load balancer is the exit, since it spreads connections without
-    /// the route moving.
-    pub fn exit_name(&self) -> String {
-        match &self.exit_group {
-            Some(group) => concord_group::load_balancer_exit(group),
-            None => concord_group::node_exit(self.leaf.info()),
-        }
-    }
-
     /// Mihomo's `Chains.String`: the outermost name with the exit in brackets.
     pub fn chain_text(&self) -> String {
         match (self.chain.first(), self.chain.last()) {
@@ -311,6 +302,9 @@ async fn decide(
 ) -> io::Result<Decision> {
     let host_key = flow.host.clone();
     let host_key = host_key.as_deref();
+    if runtime.refuses(flow.meta.inbound.kind) {
+        return resolve_named(runtime, flow, host_key, touch, "REJECT");
+    }
     if let Some(name) = flow.special_proxy.clone() {
         return resolve_named(runtime, flow, host_key, touch, &name);
     }
@@ -750,3 +744,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod refuse_tests;

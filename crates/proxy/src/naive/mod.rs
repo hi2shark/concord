@@ -253,7 +253,7 @@ fn naive(def: &ProxyDef, opts: &NaiveOpts, ctx: &BuildCtx) -> Result<Naive, Buil
         tls.alpn = ALPN.iter().map(|p| (*p).to_string()).collect();
         Dialer::H2 {
             link: Box::new(simple_link(def, &opts.server, opts.port, &tls, ctx)?),
-            windows: Windows::new(opts.stream_receive_window),
+            windows: Windows::new(opts.stream_receive_window).within(ctx.naive_h2_windows),
             tasks: ctx.tasks.clone(),
         }
     };

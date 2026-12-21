@@ -275,7 +275,7 @@ fn client_link(
         server_name: Some("localhost".to_string()),
         crypto: Crypto::Rustls(tls),
         transport: LinkTransport::Switchable {
-            transport: super::transport(&Default::default()),
+            transport: super::transport(&Default::default(), None),
             initial,
         },
         obfs: ObfsSpec::None,

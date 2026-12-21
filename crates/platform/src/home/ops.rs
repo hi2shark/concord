@@ -5,7 +5,7 @@ use std::path::Path;
 use super::secure;
 #[cfg(windows)]
 use super::win_secure;
-use super::{HomeDir, Resolved};
+use super::{CallerScope, HomeDir, Resolved};
 
 #[cfg(unix)]
 pub(super) fn is_unsupported_dir_sync(err: &io::Error) -> bool {
@@ -70,6 +70,36 @@ impl HomeDir {
             Err(err) => Err(err),
         }
     }
+
+    /// Whether `a` and `b` lead to one file where this home reads a caller's file.
+    pub fn same_file(&self, a: impl AsRef<Path>, b: impl AsRef<Path>) -> bool {
+        let id = |path: &Path| match self.is_elevated() {
+            true => self.confine(path).and_then(|path| identity(&path)),
+            false => identity(path),
+        };
+        matches!((id(a.as_ref()), id(b.as_ref())), (Ok(a), Ok(b)) if a == b)
+    }
+
+    /// [`same_file`](Self::same_file) where [`read_scoped`](Self::read_scoped) reads.
+    pub fn same_scoped(scope: &CallerScope, a: impl AsRef<Path>, b: impl AsRef<Path>) -> bool {
+        match scope {
+            CallerScope::Embedded {
+                home: Some(home), ..
+            } => home.same_file(a, b),
+            _ => matches!((identity(a.as_ref()), identity(b.as_ref())), (Ok(a), Ok(b)) if a == b),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn identity(path: &Path) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::metadata(path).map(|meta| (meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn identity(path: &Path) -> io::Result<std::path::PathBuf> {
+    std::fs::canonicalize(path)
 }
 
 #[cfg(all(test, unix))]
@@ -106,6 +136,25 @@ mod tests {
             }
             let err = home.is_regular_file("soft").unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        }
+    }
+
+    #[test]
+    fn one_file_is_told_by_where_the_home_reads_it() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.yaml"), b"x").unwrap();
+        std::fs::write(dir.path().join("other.yaml"), b"x").unwrap();
+        let owner = std::fs::metadata(dir.path()).unwrap();
+        let elevated = HomeDir::with_owner(dir.path(), owner.uid(), owner.gid());
+        let plain = HomeDir::from_backend(dir.path(), |_| Backend::Plain);
+        let working = dir.path().join("config.yaml");
+        let spelled = dir.path().join("missing/../config.yaml");
+        assert!(elevated.same_file(&spelled, &working));
+        assert!(!plain.same_file(&spelled, &working));
+        for home in [&elevated, &plain] {
+            assert!(home.same_file(dir.path().join("./config.yaml"), &working));
+            assert!(!home.same_file(dir.path().join("other.yaml"), &working));
+            assert!(!home.same_file(dir.path().join("gone.yaml"), dir.path().join("gone.yaml")));
         }
     }
 }

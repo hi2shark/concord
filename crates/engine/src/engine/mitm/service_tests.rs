@@ -71,7 +71,12 @@ async fn aggregated_module_fetch_over_64_mib_emits_failed_keeps_old_file_and_cle
     let tasks = Tasks::current(tracker.clone(), CancellationToken::new());
     let ordered = OrderedEvents::new(events.clone(), tasks.clone());
     let table = ConnTable::new(events.clone(), tasks.clone());
-    let tunnel = Tunnel::new(table.clone(), LoopbackGuard::new(false), tasks.clone());
+    let tunnel = Tunnel::with_udp_flows(
+        table.clone(),
+        LoopbackGuard::new(false),
+        tasks.clone(),
+        None,
+    );
     let service = Arc::new(MitmService::new(table, fetcher.clone(), ordered));
     let pressure =
         crate::oom::PressureArbiter::new(service.clone(), tasks.clone(), Default::default());
@@ -109,6 +114,7 @@ async fn aggregated_module_fetch_over_64_mib_emits_failed_keeps_old_file_and_cle
             vec![module],
             Limits::defaults(),
             trust,
+            Default::default(),
             tasks.clone(),
         )
         .await

@@ -31,7 +31,7 @@ fn oversized(path: &Path) -> PathBuf {
 async fn engine(home: &Path) -> Arc<Engine> {
     let engine = Engine::new(EngineConfig {
         sink: Arc::new(NoEvents),
-        android: false,
+        host: concord_engine::HostProfile::native(),
         platform: Arc::new(NativePlatform::new()),
     });
     engine.init_async(home.to_str().unwrap(), 0).await.unwrap();
@@ -68,13 +68,12 @@ async fn the_working_profile_a_core_starts_from() {
 }
 
 #[tokio::test]
-async fn a_profile_a_merge_reads() {
+async fn a_profile_a_host_applies_whole() {
     let home = tempfile::tempdir().unwrap();
     let engine = engine(home.path()).await;
-    let path = oversized(&home.path().join("merged.yaml"));
-    let source = ProfileSource::Merged {
+    let path = oversized(&home.path().join("whole.yaml"));
+    let source = ProfileSource::Whole {
         path: path.to_str().unwrap().to_string(),
-        overlay: String::new(),
     };
     let err = setup_error(&engine, source).await;
     assert!(err.contains(REFUSED), "{err}");
@@ -99,10 +98,12 @@ async fn the_file_a_core_was_started_with() {
     let home = tempfile::tempdir().unwrap();
     let engine = engine(home.path()).await;
     let path = oversized(&home.path().join("started.yaml"));
-    let read = engine
-        .read_started_file(CallerScope::Standalone, path)
-        .await;
-    let err = read.err().unwrap().to_string();
+    let file = Some((CallerScope::Standalone, path));
+    engine.set_started_from(concord_engine::StartedFrom {
+        file,
+        compose: None,
+    });
+    let err = setup_error(&engine, ProfileSource::Started).await;
     assert!(err.contains(REFUSED), "{err}");
     engine.shutdown().await;
 }
@@ -111,6 +112,8 @@ async fn the_file_a_core_was_started_with() {
 async fn the_profile_a_node_definition_is_read_from() {
     let home = tempfile::tempdir().unwrap();
     let engine = engine(home.path()).await;
+    // Only a core that owns its profile reads one from `config.yaml`.
+    engine.set_profile_controller(true);
     oversized(&home.path().join("config.yaml"));
     let read = engine.proxy_definition("node".to_string()).await;
     let err = read.unwrap_err().to_string();

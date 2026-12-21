@@ -266,7 +266,7 @@ mod tests {
         let settings = Settings::resolve(&opts).unwrap();
         let factory = Arc::new(RequestFactory::new(opts, settings, Browser::new()));
         let tasks = concord_common::Tasks::current(Default::default(), Default::default());
-        let transport = Lease::owned(Transport::new(false, dial, 0, tasks.clone()));
+        let transport = Lease::owned(Transport::within(false, dial, 0, tasks.clone(), None));
         PacketUp::start(
             factory,
             transport,

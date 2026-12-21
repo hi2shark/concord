@@ -11,9 +11,6 @@ repository.workspace = true
 [lib]
 doctest = false
 
-[features]
-external-ui = ["concord-api/external-ui"]
-
 [dependencies]
 concord-api = { workspace = true }
 concord-common = { workspace = true, features = ["io"] }

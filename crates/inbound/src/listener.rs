@@ -5,7 +5,7 @@ use concord_common::serve::{
     BackgroundServiceHandle, OnUdp, Protocol, RunningBackgroundService, RunningUdpEndpoint,
     UdpEndpointService,
 };
-use concord_common::{Address, Special, Tasks};
+use concord_common::{Address, InboundKind, Special, Tasks};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_util::sync::{CancellationToken, DropGuard};
@@ -75,6 +75,20 @@ pub enum Service {
     },
     Protocol(Protocol),
     Background(BackgroundServiceHandle),
+}
+
+/// The protocol a service speaks to its clients. A port that comes to speak another is a new
+/// endpoint: a client part way through one protocol's handshake is never let in by another's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Speaks {
+    Http,
+    Socks,
+    Mixed,
+    Redir,
+    TProxy,
+    Tunnel,
+    Protocol(InboundKind),
+    Background,
 }
 
 /// The sockets a service needs; a change here or in the address rebinds the port.
@@ -158,6 +172,19 @@ pub(crate) async fn drain_stops(ports: Vec<Port>) {
 }
 
 impl Service {
+    pub(crate) fn speaks(&self) -> Speaks {
+        match self {
+            Service::Http(_) => Speaks::Http,
+            Service::Socks { .. } => Speaks::Socks,
+            Service::Mixed { .. } => Speaks::Mixed,
+            Service::Redir { .. } => Speaks::Redir,
+            Service::TProxy { .. } => Speaks::TProxy,
+            Service::Tunnel { .. } => Speaks::Tunnel,
+            Service::Protocol(protocol) => Speaks::Protocol(protocol.kind),
+            Service::Background(_) => Speaks::Background,
+        }
+    }
+
     pub(crate) fn sockets(&self) -> Sockets {
         let (tcp, udp) = match self {
             Service::Http(_) | Service::Socks { .. } | Service::Mixed { .. } => {

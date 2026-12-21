@@ -243,14 +243,25 @@ pub(crate) fn build(
             ..info
         },
         zone: Arc::from(overlay::zone(&opts.tld_dns_zone)),
-        runs: Runs::new(Spec {
-            egress,
-            underlay: ctx.underlay.clone(),
-            toml: config::render(opts, instance_name),
-            mtu: config::mtu(opts),
-            ipv4: config::static_ipv4(opts),
-            state,
-            tasks: ctx.tasks.clone(),
-        }),
+        runs: Runs::new(spec(opts, instance_name, egress, state, ctx)),
     }))
+}
+
+fn spec(
+    opts: &EasyTierOpts,
+    instance_name: &str,
+    egress: Egress,
+    state: Option<(Arc<concord_platform::HomeDir>, std::path::PathBuf)>,
+    ctx: &BuildCtx,
+) -> Spec {
+    Spec {
+        egress,
+        underlay: ctx.underlay.clone(),
+        toml: config::render(opts, instance_name),
+        mtu: config::mtu(opts),
+        ipv4: config::static_ipv4(opts),
+        state,
+        buffers: ctx.tcp_buffers,
+        tasks: ctx.tasks.clone(),
+    }
 }

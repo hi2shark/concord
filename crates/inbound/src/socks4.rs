@@ -6,7 +6,7 @@ use concord_common::Address;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::ctx::dst_address;
-use crate::spec::AuthMode;
+use crate::spec::Asks;
 
 const CMD_CONNECT: u8 = 1;
 const GRANTED: u8 = 90;
@@ -42,7 +42,7 @@ fn is_reserved(ip: Ipv4Addr) -> bool {
 /// `transport/socks4.ServerHandshake`. SOCKS4 has no password, so with
 /// authentication configured the user id is verified against an empty password.
 /// The reply goes out before the outbound is dialed, and also when auth fails.
-pub(crate) async fn server_handshake<S>(io: &mut S, mode: AuthMode<'_>) -> io::Result<Request>
+pub(crate) async fn server_handshake<S>(io: &mut S, mode: impl Asks) -> io::Result<Request>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -93,13 +93,13 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spec::{Authenticator, ListenSpec, Policy};
+    use crate::spec::{Authenticator, CredentialPolicy, ListenSpec, Policy};
 
     async fn run(client: &[u8], auth: Option<&Authenticator>) -> (io::Result<Request>, Vec<u8>) {
         let (mut near, mut far) = tokio::io::duplex(1024);
         near.write_all(client).await.unwrap();
         near.shutdown().await.unwrap();
-        let mode = auth.map_or(AuthMode::Open, AuthMode::Required);
+        let mode = CredentialPolicy::from_parts(auth, None);
         let result = server_handshake(&mut far, mode).await;
         drop(far);
         let mut reply = Vec::new();

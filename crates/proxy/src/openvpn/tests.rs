@@ -46,7 +46,33 @@ fn opts() -> OpenVpnOpts {
 fn config(edit: impl FnOnce(&mut OpenVpnOpts)) -> Config {
     let mut opts = opts();
     edit(&mut opts);
-    Config::new(&opts).unwrap()
+    Config::new(&opts, None).unwrap()
+}
+
+#[tokio::test]
+async fn the_hosts_tcp_buffer_ceilings_reach_the_stack() {
+    let ceilings = Some(crate::stack::TcpBufferCeilings {
+        receive: std::num::NonZeroU32::new(300_000).unwrap(),
+        send: std::num::NonZeroU32::new(200_000).unwrap(),
+    });
+    let node = serde_json::json!({
+        "name": "vpn", "type": "openvpn", "server": "127.0.0.1", "port": 1194,
+        "cipher": "AES-128-GCM", "auth": "SHA256", "ca": ca(), "username": "u", "password": "p",
+    });
+    let concord_config::proxy::ProxyParse::Ok(def) = concord_config::proxy::parse_proxy(
+        node.as_object().unwrap(),
+        &concord_config::proxy::Capabilities::full(),
+    )
+    .unwrap() else {
+        unreachable!()
+    };
+    let mut ctx = crate::ctx::BuildCtx::new(
+        concord_tls::TrustStore::new(b"", vec![]),
+        crate::testing::test_tasks(),
+    );
+    ctx.tcp_buffers = ceilings;
+    let outbound = super::construct(&def, &opts(), &ctx).unwrap();
+    assert_eq!(outbound.shared.config.tcp_buffers, ceilings);
 }
 
 fn strings(list: &[&str]) -> Vec<String> {

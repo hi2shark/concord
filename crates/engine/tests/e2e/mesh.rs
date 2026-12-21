@@ -1058,6 +1058,7 @@ async fn a_datagram_to_a_mapped_address_is_sent_there_without_a_lookup() {
     rig.engine.shutdown().await;
 }
 
+#[cfg(feature = "script")]
 /// With IPv6 off a dial never tries an AAAA answer, so a subnet address there does not take
 /// the flow into the network: the A answer is dialed from the device. A DNS script answers
 /// both families whatever the switch says. The record names the address dialed.

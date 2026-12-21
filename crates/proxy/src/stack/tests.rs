@@ -88,12 +88,13 @@ fn tcp_packet_with_options(
 
 #[tokio::test]
 async fn a_stopped_stack_ends_its_listeners() {
-    let wired = Stack::start(
+    let wired = Stack::start_within(
         &StackConfig {
             addrs: vec![ADDR.into()],
             mtu: 1280,
             gso: false,
         },
+        None,
         &crate::testing::test_tasks(),
     );
     let mut accepted = wired.stack.listen_tcp(1);
@@ -103,12 +104,13 @@ async fn a_stopped_stack_ends_its_listeners() {
 }
 
 fn unwired() -> Wired {
-    Stack::start(
+    Stack::start_within(
         &StackConfig {
             addrs: vec![ADDR.into()],
             mtu: 1280,
             gso: false,
         },
+        None,
         &crate::testing::test_tasks(),
     )
 }
@@ -202,12 +204,13 @@ async fn a_listener_opened_on_a_stopped_stack_is_already_over() {
 
 #[tokio::test]
 async fn answers_pings_to_its_own_addresses_only() {
-    let wired = Stack::start(
+    let wired = Stack::start_within(
         &StackConfig {
             addrs: vec![ADDR.into(), ADDR6.into()],
             mtu: 1280,
             gso: false,
         },
+        None,
         &crate::testing::test_tasks(),
     );
     let (mut send, mut recv) = (wired.send, wired.recv);
@@ -250,12 +253,13 @@ async fn answers_pings_to_its_own_addresses_only() {
 
 #[tokio::test]
 async fn multiple_tcp_segments_reach_an_attached_socket_in_order() {
-    let wired = Stack::start(
+    let wired = Stack::start_within(
         &StackConfig {
             addrs: vec![ADDR.into()],
             mtu: 1280,
             gso: false,
         },
+        None,
         &crate::testing::test_tasks(),
     );
     let peer: SocketAddr = "100.64.0.1:8080".parse().unwrap();
@@ -340,12 +344,13 @@ async fn multiple_tcp_segments_reach_an_attached_socket_in_order() {
 #[tokio::test]
 async fn gso_enabled_stack_emits_segmented_tcp_frames_and_disabled_stack_stays_at_mtu() {
     for gso in [true, false] {
-        let wired = Stack::start(
+        let wired = Stack::start_within(
             &StackConfig {
                 addrs: vec![ADDR.into()],
                 mtu: 1280,
                 gso,
             },
+            None,
             &crate::testing::test_tasks(),
         );
         let peer: SocketAddr = "100.64.0.1:8082".parse().unwrap();
@@ -418,12 +423,13 @@ async fn gso_enabled_stack_emits_segmented_tcp_frames_and_disabled_stack_stays_a
 
 #[tokio::test]
 async fn small_mss_gso_frames_stay_within_batch_segment_limit() {
-    let wired = Stack::start(
+    let wired = Stack::start_within(
         &StackConfig {
             addrs: vec![ADDR.into()],
             mtu: 1280,
             gso: true,
         },
+        None,
         &crate::testing::test_tasks(),
     );
     let peer: SocketAddr = "100.64.0.1:8083".parse().unwrap();
@@ -530,12 +536,13 @@ async fn small_mss_gso_frames_stay_within_batch_segment_limit() {
 
 #[tokio::test]
 async fn gso_outbound_queues_bound_in_flight_segments() {
-    let wired = Stack::start(
+    let wired = Stack::start_within(
         &StackConfig {
             addrs: vec![ADDR.into()],
             mtu: 1280,
             gso: true,
         },
+        None,
         &crate::testing::test_tasks(),
     );
     let peer: SocketAddr = "100.64.0.1:8084".parse().unwrap();
@@ -644,12 +651,13 @@ async fn gso_outbound_queues_bound_in_flight_segments() {
 
 #[tokio::test]
 async fn small_payload_gso_frames_are_charged_by_buffer_capacity() {
-    let wired = Stack::start(
+    let wired = Stack::start_within(
         &StackConfig {
             addrs: vec![ADDR.into()],
             mtu: 1280,
             gso: true,
         },
+        None,
         &crate::testing::test_tasks(),
     );
     let (mut send, mut recv) = (wired.send, wired.recv);

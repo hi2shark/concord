@@ -4,6 +4,7 @@ use std::error::Error;
 use std::fmt;
 use std::io;
 use std::net::IpAddr;
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -27,6 +28,16 @@ use crate::{DomainMatch, IpMatch, msg};
 
 pub(crate) use concord_common::dns_relay::DNS_TIMEOUT;
 const DEFAULT_CACHE_SIZE: usize = 4096;
+
+/// How many answers a group caches: the profile's `cache-max-size` where it sets one, else the
+/// host's, else the resolver's own.
+pub(crate) fn cache_capacity(configured: i32, host: Option<NonZeroUsize>) -> usize {
+    usize::try_from(configured)
+        .ok()
+        .and_then(NonZeroUsize::new)
+        .or(host)
+        .map_or(DEFAULT_CACHE_SIZE, NonZeroUsize::get)
+}
 const DEFAULT_IPV6_WAIT: Duration = Duration::from_millis(100);
 
 pub(crate) struct Batch {
@@ -203,11 +214,7 @@ impl Cache {
         }
     }
 
-    fn new(algorithm: CacheAlgorithm, size: i32) -> Self {
-        let size = usize::try_from(size)
-            .ok()
-            .filter(|size| *size > 0)
-            .unwrap_or(DEFAULT_CACHE_SIZE);
+    fn new(algorithm: CacheAlgorithm, size: usize) -> Self {
         if algorithm == CacheAlgorithm::Arc {
             Cache::Arc(ArcCache::new(size))
         } else {
@@ -265,7 +272,7 @@ pub(crate) struct GroupParts {
     pub fallback_lazy: bool,
     pub policy: Arc<Vec<PolicyItem>>,
     pub cache_algorithm: CacheAlgorithm,
-    pub cache_size: i32,
+    pub cache_size: usize,
     pub ipv6_timeout: Duration,
     pub tasks: Tasks,
 }
@@ -897,5 +904,39 @@ mod read_only_tests {
             kept_after_a_read_only_walk(CacheAlgorithm::Arc, true),
             untouched
         );
+    }
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+    use crate::tests::support::{Sink, deps};
+
+    #[tokio::test]
+    async fn a_resolver_caches_as_many_answers_as_the_profile_or_else_the_host_says() {
+        for (configured, host, expected) in [
+            (0, None, 4096),
+            (-1, None, 4096),
+            (0, NonZeroUsize::new(1024), 1024),
+            (-1, NonZeroUsize::new(1024), 1024),
+            (0, NonZeroUsize::new(1), 1),
+            (77, NonZeroUsize::new(1024), 77),
+            (77, None, 77),
+        ] {
+            let config = concord_config::dns::DnsConfig {
+                cache_max_size: configured,
+                ..Default::default()
+            };
+            let deps = crate::ResolverDeps {
+                cache_entries: host,
+                ..deps(&Arc::new(Sink::default()))
+            };
+            let resolver = crate::Resolver::new(&config, &Default::default(), deps).unwrap();
+            assert_eq!(
+                resolver.memory_usage().main_cache.1,
+                expected,
+                "{configured} {host:?}"
+            );
+        }
     }
 }

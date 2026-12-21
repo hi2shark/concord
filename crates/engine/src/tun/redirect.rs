@@ -24,7 +24,7 @@ pub(crate) fn resolved(tun: &TunConfig, routing_mark: u32) -> Result<Option<Redi
     resolve(
         tun,
         routing_mark,
-        cfg!(target_os = "linux"),
+        concord_tun::AUTO_REDIRECT,
         concord_tun::redirect_backend,
     )
 }
@@ -45,10 +45,10 @@ fn admitted(resolved: Result<Option<Redirect>, Refusal>) -> Result<(), Refusal> 
 fn resolve(
     tun: &TunConfig,
     routing_mark: u32,
-    desktop_linux: bool,
+    supported: bool,
     backend: impl FnOnce() -> Backend,
 ) -> Result<Option<Redirect>, Refusal> {
-    if !(desktop_linux && tun.enable && tun.auto_redirect) {
+    if !(supported && tun.enable && tun.auto_redirect) {
         return Ok(None);
     }
     concord_tun::settle(tun.auto_route, routing_mark, backend, || requested(tun))
@@ -87,17 +87,17 @@ impl RouteSets {
         tun: &TunConfig,
         providers: Option<&RuleProviders>,
     ) -> Result<Self, UnknownProvider> {
-        Self::checked(tun, cfg!(target_os = "linux"), |name| {
+        Self::checked(tun, concord_tun::AUTO_REDIRECT, |name| {
             providers.is_some_and(|all| all.get(name).is_some())
         })
     }
 
     fn checked(
         tun: &TunConfig,
-        desktop_linux: bool,
+        supported: bool,
         declared: impl Fn(&str) -> bool,
     ) -> Result<Self, UnknownProvider> {
-        if !(desktop_linux && tun.enable && tun.auto_redirect && tun.auto_route) {
+        if !(supported && tun.enable && tun.auto_redirect && tun.auto_route) {
             return Ok(RouteSets::default());
         }
         let keyed = [

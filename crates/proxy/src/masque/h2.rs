@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use concord_common::{BoxStream, DialCx};
 use concord_quic::io_error;
-use concord_transport::h2io::{H2Body, Incoming, client_builder, spawn_handshake};
+use concord_transport::h2io::{H2Body, Incoming, client_builder_within, spawn_handshake};
 use http::{Method, Request, Uri};
 
 use super::config::Config;
@@ -16,13 +16,15 @@ pub(super) async fn connect(config: &Config, cx: &DialCx<'_>) -> io::Result<BoxS
     if tls.negotiated_alpn() != Some(b"h2") {
         return Err(io::Error::other("MASQUE server did not negotiate h2"));
     }
-    connect_io(Box::new(tls), &config.uri, &config.link.tasks).await
+    let tasks = &config.link.tasks;
+    connect_io(Box::new(tls), &config.uri, tasks, config.h2_windows).await
 }
 
 pub(super) async fn connect_io(
     io: BoxStream,
     uri: &Uri,
     tasks: &concord_common::Tasks,
+    windows: Option<concord_common::H2WindowLimit>,
 ) -> io::Result<BoxStream> {
     let authority = uri
         .authority()
@@ -44,7 +46,7 @@ pub(super) async fn connect_io(
         .header("accept-encoding", "gzip")
         .body(())
         .map_err(io_error)?;
-    let builder = client_builder();
+    let builder = client_builder_within(windows);
     let (sender, _) = spawn_handshake(&builder, io, tasks, Some(PING_INTERVAL)).await?;
     let mut sender = sender.ready().await.map_err(io_error)?;
     let (response, send) = sender.send_request(request, false).map_err(io_error)?;
@@ -112,7 +114,9 @@ mod tests {
         let peer = tokio::spawn(silent_after_a_window_update(far));
         let uri = Uri::from_static("https://example.com");
         let tasks = crate::testing::test_tasks();
-        let _stream = connect_io(Box::new(near), &uri, &tasks).await.unwrap();
+        let _stream = connect_io(Box::new(near), &uri, &tasks, None)
+            .await
+            .unwrap();
         assert_eq!(peer.await.unwrap(), (32, 47));
     }
 }

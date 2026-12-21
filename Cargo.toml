@@ -30,9 +30,12 @@ members = [
     "crates/rpc",
     "crates/ipc",
     "crates/ffi",
+    "crates/embed",
     "crates/test-support",
     "bins/desktop",
     "bins/android",
+    "bins/ios",
+    "bins/ohos",
     "tools/api-bench",
     "tools/bench",
     "xtask",
@@ -40,7 +43,7 @@ members = [
 exclude = ["vendor/boring", "vendor/cpufeatures", "vendor/gotatun", "vendor/h3", "vendor/h3-quinn", "vendor/h2", "vendor/mio", "vendor/quinn", "vendor/quinn-proto", "vendor/rustls", "vendor/shadowsocks", "vendor/tokio", "vendor/tun-rs"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.100"
 license = "GPL-3.0-or-later"
@@ -70,13 +73,14 @@ concord-inbound = { path = "crates/inbound" }
 concord-mesh = { path = "crates/mesh" }
 concord-netstack = { path = "crates/netstack" }
 concord-tun = { path = "crates/tun" }
-concord-engine = { path = "crates/engine" }
+concord-engine = { path = "crates/engine", default-features = false }
 concord-proto = { path = "crates/proto" }
 concord-api = { path = "crates/api" }
 concord-controller = { path = "crates/controller" }
 concord-rpc = { path = "crates/rpc" }
 concord-ipc = { path = "crates/ipc" }
 concord-ffi = { path = "crates/ffi" }
+concord-embed = { path = "crates/embed" }
 concord-test-support = { path = "crates/test-support" }
 
 # Runtime. tokio >= 1.54.1 fixes a timer race that caused a use-after-free

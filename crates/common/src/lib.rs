@@ -18,6 +18,7 @@ mod timing;
 pub mod tls_wire;
 #[cfg(feature = "io")]
 pub mod waiters;
+mod window;
 pub mod xhttp;
 #[cfg(any(test, feature = "zstd"))]
 pub mod zstd;
@@ -63,8 +64,6 @@ pub mod stream;
 pub mod stream_buffer;
 #[cfg(feature = "io")]
 pub mod task;
-#[cfg(feature = "io")]
-pub mod timeout;
 
 /// The core's own name: the process of the connections it opens itself and the implementation it
 /// reports to hosts.
@@ -94,6 +93,7 @@ pub use options::{CoreOptions, DEFAULT_TEST_URL, FindProcessMode, LogLevel, Test
 pub use pressure::memory_pressure;
 pub use pressure::{MemoryPressure, under_memory_pressure};
 pub use timing::{ConnStep, ConnTiming};
+pub use window::{H2WindowLimit, QuicWindowLimit};
 
 #[cfg(feature = "io")]
 pub use conn::{ConnEnd, ConnFailure, ConnMeta, ConnRecord, EndReason, FailureKind};
@@ -107,8 +107,8 @@ pub use event::{
 };
 #[cfg(feature = "io")]
 pub use flow::{
-    FlowHandler, IcmpAnswer, Replies, ReplyOut, ReplySource, SocketWatch, SocketWatcher, UdpAssoc,
-    UdpReply,
+    Answer, FlowHandler, IcmpAnswer, Replies, ReplyOut, ReplySource, SocketWatch, SocketWatcher,
+    UdpAssoc, UdpReply,
 };
 #[cfg(feature = "io")]
 pub use outbound::{

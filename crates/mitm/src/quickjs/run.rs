@@ -543,7 +543,7 @@ fn install(
 
 /// QuickJS hands over each lone surrogate as three bytes that are not UTF-8; the surrogate becomes
 /// one U+FFFD, and one scalar value of the cut.
-fn console_line(bytes: &[u8]) -> String {
+pub(super) fn console_line(bytes: &[u8]) -> String {
     let mut chars = bytes.utf8_chunks().flat_map(|chunk| {
         let lead = chunk.invalid().first().filter(|byte| *byte & 0xC0 != 0x80);
         let lone = lead.map(|_| char::REPLACEMENT_CHARACTER);
@@ -557,7 +557,10 @@ fn console_line(bytes: &[u8]) -> String {
 }
 
 fn emit_notification(setup: &Setup, title: String, subtitle: String, body: String, url: String) {
-    tracing::info!("[MITM] {} posted a notification", setup.name);
+    tracing::info!(
+        "[MITM] {} notifies {title:?} {subtitle:?} {body:?}",
+        setup.name
+    );
     if let Some(console) = &setup.console {
         let parts: Vec<&str> = [title.as_str(), subtitle.as_str(), body.as_str()]
             .into_iter()

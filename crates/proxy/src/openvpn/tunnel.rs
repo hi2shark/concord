@@ -112,12 +112,13 @@ impl Tunnel {
         );
         let addrs: Vec<IpAddr> = push.prefixes.iter().map(|prefix| prefix.ip()).collect();
         let (ping, ping_restart) = keepalive_timers(config, push);
-        let wired = Stack::start(
+        let wired = Stack::start_within(
             &StackConfig {
                 addrs: addrs.clone(),
                 mtu: config.mtu,
                 gso: false,
             },
+            config.tcp_buffers,
             tasks,
         );
         let keys = Arc::new(ArcSwap::from_pointee(Keys::first(Arc::new(

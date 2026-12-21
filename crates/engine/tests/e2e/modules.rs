@@ -364,8 +364,10 @@ async fn stash_and_surge_rule_sets_match_by_their_own_behavior_and_format() {
     rig.engine.shutdown().await;
 }
 
+#[cfg(feature = "script")]
 const SCRIPTED: &str = "$done({response: {status: 200, body: 'scripted'}})";
 
+#[cfg(feature = "script")]
 /// Quantumult X's script rewrites, each kind once, as a rewrite snippet writes them, then a
 /// Surge script; every script is fetched from `files`.
 fn script_modules(origin: u16, files: u16) -> [String; 2] {
@@ -405,6 +407,7 @@ fn modules_config(texts: &[String], a_port: u16) -> String {
     )
 }
 
+#[cfg(feature = "script")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fetched_script_of_any_format_reads_as_its_stored_file() {
     let origin = plain_echo_server().await.port();

@@ -19,23 +19,13 @@ fn render(path: &std::path::Path) -> String {
     let bytes = fs::read(path).unwrap();
     let raw =
         concord_config::parse_raw(&bytes).unwrap_or_else(|err| panic!("{}: {err}", path.display()));
-    let value = raw.to_json();
-    // The corpus is shared with stripped builds; the typed defaults test covers this feature-only key.
-    #[cfg(feature = "external-ui")]
-    let value = {
-        let mut value = value;
-        if value.get("external-ui").and_then(serde_json::Value::as_str) == Some("") {
-            value.as_object_mut().unwrap().shift_remove("external-ui");
-        }
-        value
-    };
-    let mut text = serde_json::to_string_pretty(&value).unwrap();
+    let mut text = serde_json::to_string_pretty(&raw.to_json()).unwrap();
     text.push('\n');
     text
 }
 
 #[test]
-fn config_read_matches_the_committed_output_of_every_synthetic_config() {
+fn a_parse_matches_the_committed_output_of_every_synthetic_config() {
     let bless = std::env::var_os("CONCORD_BLESS").is_some();
     let mut stale = Vec::new();
     for input in inputs() {

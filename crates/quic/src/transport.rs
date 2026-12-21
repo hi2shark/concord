@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use concord_common::QuicWindowLimit;
 use quinn::congestion::ControllerFactory;
 use quinn::{IdleTimeout, TransportConfig, VarInt};
 
@@ -10,11 +11,23 @@ pub const MAX_IDLE: Duration = Duration::from_secs(30);
 pub const STREAM_WINDOW: u64 = 15_728_640;
 pub const CONN_WINDOW: u64 = 67_108_864;
 pub const DEFAULT_SEND_WINDOW: u64 = 10_000_000;
+const QUINN_STREAM_WINDOW: u64 = 1_250_000;
 pub const DEFAULT_CWND: u64 = 32;
 /// The streams of each direction a client may hold open on a server at once. quinn
 /// preallocates an entry for every one it allows, so the unbounded count Go servers give
 /// quic-go is not available here.
 pub const SERVER_STREAMS: u64 = 1024;
+
+/// Applies `limit` to a config that otherwise keeps quinn's own windows.
+pub fn limit_windows(config: &mut TransportConfig, limit: Option<QuicWindowLimit>) {
+    let Some(limit) = limit else { return };
+    let varint = |value: u64| VarInt::from_u64(value).unwrap_or(VarInt::MAX);
+    let connection = u64::from(limit.connection.get());
+    config
+        .stream_receive_window(varint(QUINN_STREAM_WINDOW.min(limit.stream.get().into())))
+        .receive_window(varint(connection))
+        .send_window(DEFAULT_SEND_WINDOW.min(connection));
+}
 
 pub fn or_default(value: impl Into<u64>, fallback: u64) -> u64 {
     match value.into() {
@@ -47,6 +60,8 @@ pub struct Transport {
     pub initial_mtu: Option<u16>,
     pub mtu_discovery_upper_bound: Option<u16>,
     pub congestion: Option<Arc<dyn ControllerFactory + Send + Sync>>,
+    /// Bounds both receive windows and the send window.
+    pub limit: Option<QuicWindowLimit>,
 }
 
 impl Transport {
@@ -58,8 +73,18 @@ impl Transport {
             .clamp(DEFAULT_SEND_WINDOW, CONN_WINDOW)
     }
 
-    pub fn build(self) -> Arc<TransportConfig> {
+    pub fn build(mut self) -> Arc<TransportConfig> {
         let varint = |value: u64| VarInt::from_u64(value).unwrap_or(VarInt::MAX);
+        let mut send_window = self
+            .peer_bounded_send
+            .then(|| self.peer_bounded_send_window())
+            .or(self.send_window);
+        if let Some(limit) = self.limit {
+            let connection = u64::from(limit.connection.get());
+            self.stream_window = self.stream_window.min(limit.stream.get().into());
+            self.conn_window = self.conn_window.min(connection);
+            send_window = Some(send_window.unwrap_or(DEFAULT_SEND_WINDOW).min(connection));
+        }
         let conn_window = varint(self.conn_window);
         let mut config = transport_config();
         config
@@ -70,16 +95,13 @@ impl Transport {
         if self.datagram_frame != 0 {
             configure_datagrams(&mut config, self.datagram_frame);
         }
-        if self.peer_bounded_send {
-            config.send_window(self.peer_bounded_send_window());
+        if let Some(send_window) = send_window {
+            config.send_window(send_window);
         }
         if let Some(streams) = self.streams {
             config
                 .max_concurrent_bidi_streams(varint(streams))
                 .max_concurrent_uni_streams(varint(streams));
-        }
-        if let Some(send_window) = self.send_window {
-            config.send_window(send_window);
         }
         if let Some(initial_mtu) = self.initial_mtu {
             config.initial_mtu(initial_mtu);
@@ -135,7 +157,60 @@ mod tests {
             initial_mtu: None,
             mtu_discovery_upper_bound: None,
             congestion: None,
+            limit: None,
         }
+    }
+
+    fn assert_windows(config: &TransportConfig, stream: u64, connection: u64, send: u64) {
+        let debug = format!("{config:?}");
+        for expected in [
+            format!("stream_receive_window: {stream},"),
+            format!(" receive_window: {connection},"),
+            format!("send_window: {send},"),
+        ] {
+            assert!(debug.contains(&expected), "{expected} not in {debug}");
+        }
+    }
+
+    fn quic_limit(stream: u32, connection: u32) -> Option<QuicWindowLimit> {
+        Some(QuicWindowLimit {
+            stream: std::num::NonZeroU32::new(stream)?,
+            connection: std::num::NonZeroU32::new(connection)?,
+        })
+    }
+
+    #[test]
+    fn a_limit_bounds_the_receive_and_send_windows() {
+        let limit = quic_limit(1 << 20, 4 << 20);
+        for peer_bounded in [false, true] {
+            let config = Transport {
+                limit,
+                ..sample_transport(STREAM_WINDOW, CONN_WINDOW, peer_bounded)
+            }
+            .build();
+            assert_windows(&config, 1 << 20, 4 << 20, 4 << 20);
+        }
+        let below = Transport {
+            limit,
+            ..sample_transport(512 << 10, 2 << 20, false)
+        }
+        .build();
+        assert_windows(&below, 512 << 10, 2 << 20, 4 << 20);
+    }
+
+    #[test]
+    fn a_limit_on_quinns_own_windows_only_lowers_them() {
+        let mut config = TransportConfig::default();
+        let untouched = format!("{config:?}");
+        limit_windows(&mut config, None);
+        assert_eq!(format!("{config:?}"), untouched);
+        assert!(untouched.contains(&format!("stream_receive_window: {QUINN_STREAM_WINDOW},")));
+
+        let limit = quic_limit;
+        limit_windows(&mut config, limit(512 << 10, 4 << 20));
+        assert_windows(&config, 512 << 10, 4 << 20, 4 << 20);
+        limit_windows(&mut config, limit(8 << 20, 64 << 20));
+        assert_windows(&config, QUINN_STREAM_WINDOW, 64 << 20, DEFAULT_SEND_WINDOW);
     }
 
     #[test]

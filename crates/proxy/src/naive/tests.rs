@@ -600,6 +600,22 @@ fn windows_follow_naive_and_cronet_go() {
     assert_ne!(Windows::new(0), Windows::new(1 << 20));
 }
 
+#[test]
+fn a_window_limit_bounds_the_default_and_the_configured_windows() {
+    let limit = concord_common::H2WindowLimit::new(1 << 20, 4 << 20);
+    assert_eq!(
+        Windows::new(0).within(limit),
+        Windows::new(0).within(limit).within(limit)
+    );
+    assert_ne!(Windows::new(0).within(limit), Windows::new(0));
+    assert_eq!(
+        Windows::new(0).within(limit),
+        Windows::new(256 << 20).within(limit)
+    );
+    assert_eq!(Windows::new(2 << 20).within(limit), Windows::new(2 << 20));
+    assert_eq!(Windows::new(0).within(None), Windows::new(0));
+}
+
 #[tokio::test]
 async fn reset_sessions_closes_underlying_connection_while_old_tunnel_is_held() {
     let server = server(Answer::Padded).await;

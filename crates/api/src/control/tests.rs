@@ -1,6 +1,4 @@
 use std::path::Path;
-#[cfg(feature = "external-ui")]
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,34 +12,7 @@ use super::{Control, ControlOptions, Reload};
 use crate::bus::EventBus;
 
 mod peer_ports;
-
-#[cfg(feature = "external-ui")]
-use super::config::external_ui_path;
-
-#[cfg(feature = "external-ui")]
-#[test]
-fn external_ui_paths_keep_absolute_names_and_join_relative_ones() {
-    let home = tempfile::tempdir().unwrap();
-    assert_eq!(external_ui_path("", home.path()), PathBuf::new());
-    assert_eq!(external_ui_path("ui", home.path()), home.path().join("ui"));
-    let absolute = home.path().join("elsewhere");
-    assert_eq!(
-        external_ui_path(absolute.to_str().unwrap(), home.path()),
-        absolute
-    );
-
-    #[cfg(unix)]
-    {
-        use std::ffi::OsString;
-        use std::os::unix::ffi::OsStringExt;
-
-        let non_utf8_home = home.path().join(OsString::from_vec(vec![0xff]));
-        assert_eq!(
-            external_ui_path("ui", &non_utf8_home),
-            non_utf8_home.join("ui")
-        );
-    }
-}
+mod route;
 
 fn embedded() -> Arc<Control> {
     control_with(ControlOptions::default())
@@ -51,7 +22,7 @@ fn control_with(options: ControlOptions) -> Arc<Control> {
     let bus = EventBus::new();
     let engine = Engine::new(EngineConfig {
         sink: bus.clone(),
-        android: false,
+        host: concord_engine::HostProfile::native(),
         platform: Arc::new(NativePlatform::new()),
     });
     Control::new(engine, bus, options)
@@ -67,18 +38,32 @@ async fn init(control: &Control, home: &Path) {
         .unwrap();
 }
 
-/// A config the engine takes and then fails on: the merged profile cannot be saved over a
+/// A config the engine takes and then fails on: what it was accepted as cannot be saved over a
 /// directory.
 fn unsavable(home: &Path) -> ConfigApplyParams {
     let profile = home.join("profile.yaml");
     std::fs::write(&profile, "rules:\n  - MATCH,DIRECT\n").unwrap();
-    let _ = std::fs::remove_file(home.join("config.yaml"));
-    std::fs::create_dir(home.join("config.yaml")).unwrap();
+    std::fs::create_dir(home.join("accepted.json")).unwrap();
     ConfigApplyParams {
-        profile: Some(ProfileRef {
+        source: ApplySource::Whole {
             path: profile.to_str().unwrap().to_string(),
-        }),
-        ..ConfigApplyParams::default()
+            setup: ApplySetup::default(),
+        },
+    }
+}
+
+/// The home's `config.yaml`, applied whole.
+fn whole(home: &Path) -> ConfigApplyParams {
+    whole_with(home, ApplySetup::default())
+}
+
+/// The home's `config.yaml`, applied whole with `setup`.
+fn whole_with(home: &Path, setup: ApplySetup) -> ConfigApplyParams {
+    ConfigApplyParams {
+        source: ApplySource::Whole {
+            path: home.join("config.yaml").to_str().unwrap().to_string(),
+            setup,
+        },
     }
 }
 
@@ -95,17 +80,17 @@ async fn a_config_the_engine_commits_clears_the_failure() {
     control
         .config_apply_as(Origin::Host, unsavable(home.path()))
         .await
-        .expect_err("the merged profile cannot be saved over a directory");
+        .expect_err("what the apply was accepted as cannot be saved over a directory");
     assert_eq!(shown(&control).0, EngineState::Failed);
 
-    std::fs::remove_dir(home.path().join("config.yaml")).unwrap();
+    std::fs::remove_dir(home.path().join("accepted.json")).unwrap();
     std::fs::write(
         home.path().join("config.yaml"),
         "rules:\n  - MATCH,DIRECT\n",
     )
     .unwrap();
     control
-        .config_apply_as(Origin::Host, ConfigApplyParams::default())
+        .config_apply_as(Origin::Host, whole(home.path()))
         .await
         .unwrap();
     assert_eq!(
@@ -152,7 +137,7 @@ async fn a_patch_the_engine_refuses_leaves_the_log_level() {
     )
     .unwrap();
     control
-        .config_apply_as(Origin::Host, ConfigApplyParams::default())
+        .config_apply_as(Origin::Host, whole(home.path()))
         .await
         .unwrap();
     let level = control.bus.gate().level();
@@ -255,54 +240,4 @@ async fn a_reload_publishes_its_new_secret_before_the_old_fake_ip_saver_writes()
     assert_eq!(settings.borrow().secret, "new");
     assert!(cache.exists(), "the old saver never wrote");
     control.shutdown().await;
-}
-
-#[cfg(feature = "external-ui")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn external_ui_comes_only_from_a_profile_the_core_owns() {
-    let home = tempfile::tempdir().unwrap();
-    std::fs::write(
-        home.path().join("config.yaml"),
-        "external-ui: ui\nrules:\n  - MATCH,DIRECT\n",
-    )
-    .unwrap();
-
-    let embedded = embedded();
-    init(&embedded, home.path()).await;
-    let result = embedded
-        .config_apply_as(Origin::Host, ConfigApplyParams::default())
-        .await
-        .unwrap();
-    assert!(
-        result.warnings.iter().any(|warning| {
-            warning.code.as_deref() == Some("host_owned_key")
-                && warning.path == "external-ui"
-                && warning.level == "info"
-        }),
-        "{:?}",
-        result.warnings
-    );
-    assert!(
-        embedded
-            .external_controller()
-            .borrow()
-            .external_ui
-            .is_empty()
-    );
-    embedded.shutdown().await;
-
-    let standalone = control_with(ControlOptions {
-        profile_controller: true,
-        ..ControlOptions::default()
-    });
-    init(&standalone, home.path()).await;
-    standalone
-        .reload_profile_as(Origin::Host, Reload::Started)
-        .await
-        .unwrap();
-    assert_eq!(
-        standalone.external_controller().borrow().external_ui,
-        home.path().join("ui")
-    );
-    standalone.shutdown().await;
 }

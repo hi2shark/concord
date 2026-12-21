@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use concord_common::sync::lock;
-use concord_common::{BoxStream, FlowHandler, FlowMeta, Tasks, UdpFlow, UdpPayload, UdpReply};
+use concord_common::{
+    Answer, BoxStream, FlowHandler, FlowMeta, Tasks, UdpFlow, UdpPayload, UdpReply,
+};
 use concord_inbound::{ListenError, ListenSpec, ListenerId, ListenerKind, Listeners};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -20,6 +22,7 @@ type TcpFn = dyn Fn(FlowMeta, BoxStream) + Send + Sync;
 
 pub struct Fake {
     on_tcp: Box<TcpFn>,
+    refusing: Option<i32>,
     pub flows: Mutex<Vec<FlowMeta>>,
     pub datagrams: Mutex<Vec<(FlowMeta, Vec<u8>)>>,
     pub conns: Mutex<Vec<u64>>,
@@ -30,6 +33,7 @@ impl Fake {
     pub fn new(on_tcp: impl Fn(FlowMeta, BoxStream) + Send + Sync + 'static) -> Arc<Self> {
         Arc::new(Fake {
             on_tcp: Box::new(on_tcp),
+            refusing: None,
             flows: Mutex::new(Vec::new()),
             datagrams: Mutex::new(Vec::new()),
             conns: Mutex::new(Vec::new()),
@@ -44,6 +48,12 @@ impl Fake {
                 let _ = tokio::io::copy(&mut rd, &mut wr).await;
             });
         })
+    }
+
+    pub fn refusing(errno: i32) -> Arc<Self> {
+        let mut fake = Arc::into_inner(Fake::new(|_, _| {})).unwrap();
+        fake.refusing = Some(errno);
+        Arc::new(fake)
     }
 
     pub fn flow_count(&self) -> usize {
@@ -63,6 +73,17 @@ impl FlowHandler for Fake {
     fn handle_tcp(&self, meta: FlowMeta, stream: BoxStream) {
         lock(&self.flows).push(meta.clone());
         (self.on_tcp)(meta, stream);
+    }
+
+    fn handle_tcp_answering(&self, meta: FlowMeta, mut stream: BoxStream, answer: Box<dyn Answer>) {
+        match self.refusing {
+            Some(errno) => {
+                lock(&self.flows).push(meta);
+                answer.refuse(&io::Error::from_raw_os_error(errno));
+                tokio::spawn(async move { stream.shutdown().await });
+            }
+            None => self.handle_tcp(meta, stream),
+        }
     }
 
     fn handle_udp(&self, flow: UdpFlow<'_>, payload: UdpPayload<'_>, reply: &Arc<dyn UdpReply>) {

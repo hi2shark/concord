@@ -15,7 +15,7 @@ use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use concord_common::CoreOptions;
-use concord_common::intercept::{InterceptFlow, Offer};
+use concord_common::intercept::{FlowName, InterceptFlow, Offer};
 use concord_test_support::{port_to_bind_later, tcp_echo};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -23,6 +23,7 @@ use tokio::time::{sleep, timeout};
 
 use super::mesh_tests::nameserver;
 use super::tests::{bare_engine, running, socks};
+#[cfg(feature = "script")]
 use super::tests::{block_index, unblock_index};
 use super::*;
 
@@ -730,7 +731,7 @@ async fn invalid_mitm_limits_reject_apply_without_mutating_active_mitm_or_module
     let applied_events = Arc::new(CountApplied(AtomicUsize::new(0)));
     let home = tempfile::tempdir().unwrap();
     let engine = Engine::new(EngineConfig {
-        android: false,
+        host: crate::HostProfile::native(),
         platform: Arc::new(concord_platform::NativePlatform::default()),
         sink: applied_events.clone(),
     });
@@ -738,6 +739,7 @@ async fn invalid_mitm_limits_reject_apply_without_mutating_active_mitm_or_module
         .init_async(home.path().to_str().unwrap(), 0)
         .await
         .unwrap();
+    engine.set_profile_controller(true);
 
     let good_cfg = "\
 mixed-port: 0
@@ -800,8 +802,7 @@ rules:
                 dst: Address::new("example.test", 80),
                 dscp: 0,
             },
-            host: Some("example.test".into()),
-            sniffed: false,
+            name: FlowName::Given("example.test".into()),
             dst_ip: None,
             port: 80,
             timing: ConnTiming::default(),
@@ -836,13 +837,12 @@ mitm:
 rules:
   - MATCH,DIRECT
 ";
-    let base_path = home.path().join("candidate-base.yaml");
-    std::fs::write(&base_path, "rules:\n  - MATCH,DIRECT\n").unwrap();
+    let bad_path = home.path().join("candidate.yaml");
+    std::fs::write(&bad_path, bad_cfg).unwrap();
     let err = engine
         .setup(SetupRequest {
-            source: crate::ProfileSource::Merged {
-                path: base_path.to_str().unwrap().to_string(),
-                overlay: bad_cfg.to_string(),
+            source: crate::ProfileSource::Whole {
+                path: bad_path.to_str().unwrap().to_string(),
             },
             selected: Default::default(),
             options: CoreOptions {
@@ -902,6 +902,7 @@ rules:
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
 }
 
+#[cfg(feature = "script")]
 #[tokio::test]
 async fn setup_as_succeeds_while_script_slot_busy_and_isolates_interleaved_module_download() {
     let empty_setup = || SetupRequest {
@@ -1139,6 +1140,7 @@ impl concord_common::EventSink for RecordEvents {
     }
 }
 
+#[cfg(feature = "script")]
 #[tokio::test]
 async fn superseded_module_download_cancels_cleanly_and_leaves_no_side_effects() {
     use concord_common::ResourcePhase;
@@ -1146,7 +1148,7 @@ async fn superseded_module_download_cancels_cleanly_and_leaves_no_side_effects()
     let events = Arc::new(RecordEvents(Default::default()));
     let home = tempfile::tempdir().unwrap();
     let engine = Engine::new(EngineConfig {
-        android: false,
+        host: crate::HostProfile::native(),
         platform: Arc::new(concord_platform::NativePlatform::default()),
         sink: events.clone(),
     });
@@ -1349,6 +1351,7 @@ async fn superseded_module_download_cancels_cleanly_and_leaves_no_side_effects()
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
 }
 
+#[cfg(feature = "script")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mitm_old_gen_download_finishing_inside_a_setup_never_reaches_the_new_profile() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1433,12 +1436,18 @@ async fn mitm_old_gen_download_finishing_inside_a_setup_never_reaches_the_new_pr
     );
     std::fs::write(home.path().join("config.yaml"), cfg_b).unwrap();
     let home_dir = engine.home().unwrap();
-    let (profile_b, _) =
-        crate::apply::read_profile(&engine.shared, &home_dir, crate::apply::Source::Working)
-            .await
-            .unwrap()
-            .unwrap();
-    let limits_b = engine.mitm().resolve_limits(&profile_b.mitm).unwrap();
+    let crate::apply::Read {
+        profile: profile_b, ..
+    } = crate::apply::read_profile(
+        &engine.shared,
+        &home_dir,
+        crate::apply::Source::Working,
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let limits_b = concord_mitm::resolve_limits(profile_b.mitm.limits).unwrap();
     let term_b = engine.mitm().snapshot_active().unwrap();
     let trust_b = engine.mitm().current_mitm().unwrap().current_trust();
     let prep_b = engine
@@ -1449,6 +1458,7 @@ async fn mitm_old_gen_download_finishing_inside_a_setup_never_reaches_the_new_pr
             profile_b.modules,
             limits_b,
             trust_b,
+            Default::default(),
             engine.shared.proxy_tasks.tasks(),
         )
         .await
@@ -1503,6 +1513,7 @@ async fn mitm_old_gen_download_finishing_inside_a_setup_never_reaches_the_new_pr
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
 }
 
+#[cfg(feature = "script")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mitm_refresh_installs_new_content_and_refuses_content_that_does_not_compile() {
     use concord_config::mitm::modules::{MANAGED_DIR, MITM_DIR};
@@ -1715,8 +1726,7 @@ async fn mitm_large_map_local_file_stays_on_disk_while_the_old_engine_serves_acr
         };
         InterceptFlow {
             meta,
-            host: Some(concord_common::Host::from("example.test")),
-            sniffed: false,
+            name: FlowName::Given("example.test".into()),
             dst_ip: None,
             port: 80,
             timing: ConnTiming::start(),
@@ -1918,7 +1928,7 @@ async fn ordered_events_preserves_fifo_across_mitm_callback_apply_and_select_and
     });
     let home = tempfile::tempdir().unwrap();
     let engine = Engine::new(EngineConfig {
-        android: false,
+        host: crate::HostProfile::native(),
         platform: Arc::new(concord_platform::NativePlatform::default()),
         sink: sink.clone(),
     });
@@ -2039,7 +2049,7 @@ async fn ordered_events_delivers_applied_then_selected_in_sequence() {
     let sink = Arc::new(StateSink(Default::default()));
     let home = tempfile::tempdir().unwrap();
     let engine = Engine::new(EngineConfig {
-        android: false,
+        host: crate::HostProfile::native(),
         platform: Arc::new(concord_platform::NativePlatform::default()),
         sink: sink.clone(),
     });
@@ -2208,12 +2218,16 @@ rules:
     )
     .unwrap();
     let home_dir = engine.home().unwrap();
-    let (profile, _) =
-        crate::apply::read_profile(&engine.shared, &home_dir, crate::apply::Source::Working)
-            .await
-            .unwrap()
-            .unwrap();
-    let limits = engine.mitm().resolve_limits(&profile.mitm).unwrap();
+    let crate::apply::Read { profile, .. } = crate::apply::read_profile(
+        &engine.shared,
+        &home_dir,
+        crate::apply::Source::Working,
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let limits = concord_mitm::resolve_limits(profile.mitm.limits).unwrap();
     let staged = engine
         .mitm()
         .prepare_apply(
@@ -2222,6 +2236,7 @@ rules:
             profile.modules,
             limits,
             engine.mitm().current_mitm().unwrap().current_trust(),
+            Default::default(),
             engine.shared.proxy_tasks.tasks(),
         )
         .await
@@ -2282,6 +2297,7 @@ fn seed_fetched(home: &std::path::Path, url: &str, content: &str) {
     .unwrap();
 }
 
+#[cfg(feature = "script")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn setup_cancelled_before_handover_preserves_old_services_options_and_events() {
     use concord_common::{Change, CoreEvent, EventSink};
@@ -2330,7 +2346,7 @@ async fn setup_cancelled_before_handover_preserves_old_services_options_and_even
     let engine = Engine::new(EngineConfig {
         platform: Arc::new(concord_platform::NativePlatform::new()),
         sink: events.clone(),
-        android: false,
+        host: crate::HostProfile::native(),
     });
     let home = tempfile::tempdir().unwrap();
     seed_fetched(home.path(), "https://old.test/old.js", "$done({ old: 1 });");
@@ -2804,7 +2820,7 @@ async fn init_async_dropped_while_closing_the_old_store_still_completes_the_swit
 async fn a_home_switch_waits_for_a_setup_that_read_the_old_home() {
     let events = Arc::new(RecordEvents(Default::default()));
     let engine = Engine::new(EngineConfig {
-        android: false,
+        host: crate::HostProfile::native(),
         platform: Arc::new(concord_platform::NativePlatform::default()),
         sink: events.clone(),
     });
@@ -3085,8 +3101,7 @@ async fn an_apply_hands_the_hosts_trust_to_the_section_it_publishes() {
             dst: Address::new("example.test", 443),
             dscp: 0,
         },
-        host: Some("example.test".into()),
-        sniffed: false,
+        name: FlowName::Given("example.test".into()),
         dst_ip: None,
         port: 443,
         timing: ConnTiming::default(),
@@ -3352,8 +3367,8 @@ async fn a_profile_that_cannot_be_saved_leaves_the_module_index_alone() {
     let before = std::fs::read_to_string(&index).unwrap();
     assert!(before.contains(url), "{before}");
 
-    std::fs::remove_file(home.path().join("config.yaml")).unwrap();
-    std::fs::create_dir(home.path().join("config.yaml")).unwrap();
+    std::fs::remove_file(home.path().join("accepted.json")).unwrap();
+    std::fs::create_dir(home.path().join("accepted.json")).unwrap();
     let refused = engine
         .setup(SetupRequest {
             source: crate::ProfileSource::Text(
@@ -3363,7 +3378,10 @@ async fn a_profile_that_cannot_be_saved_leaves_the_module_index_alone() {
             ..super::tests::setup_request()
         })
         .await;
-    assert!(refused.is_err(), "the working profile cannot be written");
+    assert!(
+        refused.is_err(),
+        "what the profile was accepted as cannot be saved"
+    );
     assert_eq!(
         std::fs::read_to_string(&index).unwrap(),
         before,
@@ -3419,10 +3437,81 @@ async fn of_two_overlapping_setups_the_one_admitted_later_stays() {
         timeout(PATIENCE, setup).await.unwrap().unwrap().unwrap();
     }
 
-    assert_eq!(
-        std::fs::read(home.path().join("config.yaml")).unwrap(),
-        text("m-second")
-    );
+    assert!(super::commit_tests::saved_with(&engine, "name: m-second"));
     assert_eq!(engine.mitm().module_status().unwrap()[0].name, "m-second");
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_large_local_map_file_applied_again_is_answered_from_the_last_apply() {
+    use concord_common::{Address, ConnTiming, FlowMeta, InboundInfo, InboundKind, Network};
+
+    let flow = || InterceptFlow {
+        meta: FlowMeta {
+            dscp: 0,
+            network: Network::Tcp,
+            inbound: InboundInfo::new(InboundKind::Http),
+            src: SocketAddr::from((Ipv4Addr::LOCALHOST, 12345)),
+            dst: Address::new("example.test", 80),
+        },
+        name: FlowName::Given("example.test".into()),
+        dst_ip: None,
+        port: 80,
+        timing: ConnTiming::start(),
+        dns_queries: Vec::new(),
+    };
+    let home = tempfile::tempdir().unwrap();
+    let resources = home
+        .path()
+        .join(concord_config::mitm::modules::RESOURCES_DIR);
+    std::fs::create_dir_all(&resources).unwrap();
+    std::fs::write(
+        home.path().join("config.yaml"),
+        "mixed-port: 0\nmitm:\n  enable: true\n  hostname:\n    - example.test\n  map-local:\n    - '^http://example\\.test/big data=big.bin'\nrules:\n  - MATCH,DIRECT\n",
+    )
+    .unwrap();
+    let engine = bare_engine();
+    engine
+        .init_async(home.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
+    let request = || SetupRequest {
+        source: crate::ProfileSource::Working,
+        selected: Default::default(),
+        options: CoreOptions::default(),
+    };
+    for (applied, fill) in b"ab".iter().copied().enumerate() {
+        // Larger than a piece held in memory, so it is answered from the saved body's range.
+        let payload = vec![fill; 48 * 1024];
+        std::fs::write(resources.join("big.bin"), &payload).unwrap();
+        engine.setup_as(Origin::Host, request()).await.unwrap();
+        if applied == 0 {
+            engine.start_listeners().await;
+        }
+        let mut wire = Vec::new();
+        let answered = timeout(PATIENCE, async {
+            loop {
+                let (mut client, side) = tokio::io::duplex(64 * 1024);
+                let req = b"GET /big HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n";
+                let offer = serve_mitm(&engine, flow(), side, req);
+                wire.clear();
+                let read = timeout(Duration::from_secs(1), client.read_to_end(&mut wire)).await;
+                offer.abort();
+                if read.is_ok() && chunked_body(&wire).as_ref() == Some(&payload) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await;
+        let head = String::from_utf8_lossy(&wire[..wire.len().min(200)]).into_owned();
+        let present = resources.join("big.bin").is_file();
+        let warnings: Vec<String> = engine.warnings().iter().map(|w| format!("{w:?}")).collect();
+        let status = format!("{:?}", engine.mitm().module_status());
+        assert!(
+            answered.is_ok(),
+            "apply {applied} answered {head:?}: {present} {warnings:?} {status}"
+        );
+    }
+    engine.shutdown().await;
 }

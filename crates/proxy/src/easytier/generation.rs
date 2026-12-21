@@ -60,15 +60,17 @@ impl Generation {
         notifier: Notifier,
         reach: Arc<Reach>,
         mtu: usize,
+        buffers: Option<crate::stack::TcpBufferCeilings>,
         ipv4: Option<Ipv4Addr>,
         tasks: &Tasks,
     ) -> (Arc<Generation>, StackRecv) {
-        let wired = Stack::start(
+        let wired = Stack::start_within(
             &StackConfig {
                 addrs: ipv4.into_iter().map(Into::into).collect(),
                 mtu,
                 gso: false,
             },
+            buffers,
             tasks,
         );
         let (to_stack, incoming) = mpsc::channel(INBOUND_PACKETS);

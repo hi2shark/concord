@@ -12,8 +12,6 @@ use super::pool::TxPool;
 use super::replies::ReplyQueue;
 use super::reply_packet::ReplyPacket;
 
-pub(super) const TABLE_LIMIT: usize = 16_384;
-
 #[derive(Default)]
 pub(crate) struct FxHasher(u64);
 
@@ -171,11 +169,12 @@ impl UdpTable {
         pool: Arc<TxPool>,
         replies: Weak<ReplyQueue>,
         mtu: usize,
+        limit: usize,
     ) -> Self {
         UdpTable {
             entries: HashMap::with_capacity_and_hasher(256, FxBuild::default()),
             recency: VecDeque::with_capacity(256),
-            limit: TABLE_LIMIT,
+            limit,
             timeout_micros,
             now: 0,
             pool,
@@ -184,11 +183,6 @@ impl UdpTable {
             #[cfg(test)]
             work_steps: 0,
         }
-    }
-
-    pub(super) fn with_limit(mut self, limit: usize) -> Self {
-        self.limit = limit.max(1);
-        self
     }
 
     fn limit(&self) -> usize {
@@ -269,8 +263,12 @@ mod tests {
     use concord_netstack::wire::{parse_ip, parse_udp};
 
     fn table(slots: usize) -> (UdpTable, Arc<TxPool>) {
+        table_within(slots, 16_384)
+    }
+
+    fn table_within(slots: usize, limit: usize) -> (UdpTable, Arc<TxPool>) {
         let pool = Arc::new(TxPool::new(slots, 256, Default::default()));
-        let table = UdpTable::new(1_000_000, Arc::clone(&pool), Weak::new(), 256);
+        let table = UdpTable::new(1_000_000, Arc::clone(&pool), Weak::new(), 256, limit);
         (table, pool)
     }
 
@@ -420,8 +418,7 @@ mod tests {
     #[test]
     fn full_table_evicts_oldest_in_amortized_constant_steps() {
         let limit = 256usize;
-        let (table, _pool) = table(1);
-        let mut table = table.with_limit(limit);
+        let (mut table, _pool) = table_within(1, limit);
         let kept_addr = source(0);
         let evicted_addr = source(1);
         let kept_first = Arc::clone(table.reply_for(kept_addr));
@@ -459,8 +456,7 @@ mod tests {
 
     #[test]
     fn sweep_prunes_recency_so_reinserted_sources_stay_cached() {
-        let (table, _pool) = table(1);
-        let mut table = table.with_limit(4);
+        let (mut table, _pool) = table_within(1, 4);
         let reused = source(0);
         let _ = table.reply_for(reused);
         let _ = table.reply_for(source(1));

@@ -29,8 +29,6 @@ pub enum DatError {
         #[from]
         BudgetExceeded,
     ),
-    /// Carries nothing of the record's value, here or as a source: the file is remote, and this
-    /// reaches logs and host events.
     #[error("{category} record {record}: invalid {field}: {reason}")]
     Record {
         category: String,
@@ -246,23 +244,18 @@ impl<'a> SiteAccumulator<'a> {
         };
         match domain.kind {
             KIND_PLAIN => self.plain.push(domain.value.into_boxed_str()),
-            KIND_REGEX => self.regexes.push(&domain.value).map_err(|err| {
-                let reason = match err {
-                    regex::Error::CompiledTooBig(limit) => {
-                        format!("compiles to more than {limit} bytes")
-                    }
-                    _ => "syntax error".to_owned(),
-                };
-                invalid("Regex", reason)
-            })?,
+            KIND_REGEX => self
+                .regexes
+                .push(&domain.value)
+                .map_err(|err| invalid("Regex", format!("{:?}: {err}", domain.value)))?,
             KIND_DOMAIN => self
                 .builder
                 .insert(&["+.", &domain.value].concat())
-                .map_err(|err| invalid("Domain", err.reason.to_string()))?,
+                .map_err(|err| invalid("Domain", format!("{:?}: {}", domain.value, err.reason)))?,
             KIND_FULL => self
                 .builder
                 .insert(&domain.value)
-                .map_err(|err| invalid("Full", err.reason.to_string()))?,
+                .map_err(|err| invalid("Full", format!("{:?}: {}", domain.value, err.reason)))?,
             other => return Err(DatError::UnsupportedDomainType(other)),
         }
         Ok(())
@@ -417,9 +410,9 @@ mod tests {
     }
 
     #[test]
-    fn a_record_that_cannot_be_built_is_named_without_its_value() {
+    fn a_record_that_cannot_be_built_names_its_location_and_value() {
         for (kind, field, value, reason) in [
-            (KIND_REGEX, "Regex", "hunter2(", "syntax error"),
+            (KIND_REGEX, "Regex", "hunter2(", "unclosed group"),
             (
                 KIND_DOMAIN,
                 "Domain",
@@ -436,12 +429,12 @@ mod tests {
             let err = SiteAccumulator::new(&[], MatchPolarity::Positive)
                 .push("cn", 3, domain)
                 .unwrap_err();
-            assert_eq!(
-                err.to_string(),
-                format!("cn record 3: invalid {field}: {reason}")
+            let text = err.to_string();
+            assert!(
+                text.starts_with(&format!("cn record 3: invalid {field}: {value:?}: ")),
+                "{text}"
             );
-            assert!(!format!("{err:?}").contains("hunter2"), "{err:?}");
-            assert!(std::error::Error::source(&err).is_none());
+            assert!(text.contains(reason), "{text}");
         }
     }
 

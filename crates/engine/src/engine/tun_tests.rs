@@ -208,7 +208,7 @@ async fn set_up_with_held_close() -> (Arc<super::Engine>, u16, TempDir, Finished
 
 async fn android_initialized(profile: &str) -> (Arc<super::Engine>, TempDir) {
     let engine = super::Engine::new(super::EngineConfig {
-        android: true,
+        host: crate::HostProfile::android(),
         ..quiet_config()
     });
     let home = tempfile::tempdir().unwrap();
@@ -361,7 +361,7 @@ impl NamedServers {
 
 #[async_trait::async_trait]
 impl concord_platform::Platform for NamedServers {
-    fn protect(&self, socket: concord_common::RawSocket) -> bool {
+    fn protect(&self, socket: concord_common::RawSocket) -> concord_platform::Protection {
         self.native.protect(socket)
     }
 
@@ -377,10 +377,23 @@ impl concord_platform::Platform for NamedServers {
     }
 
     fn system_dns(&self) -> Option<Vec<SocketAddr>> {
-        Some(lock(&self.servers).clone())
+        let servers = lock(&self.servers).clone();
+        #[cfg(target_os = "macos")]
+        {
+            let upstreams = self.native.system_upstreams(servers);
+            assert!(upstreams.iter().flatten().all(|s| s.ip().is_loopback()));
+            upstreams
+        }
+        #[cfg(not(target_os = "macos"))]
+        Some(servers)
+    }
+
+    fn network_changed(&self) {
+        self.native.network_changed();
     }
 
     fn set_tun_dns_servers(&self, servers: Vec<IpAddr>) {
+        self.native.set_tun_dns_servers(servers.clone());
         *lock(&self.tun_dns) = servers;
     }
 
@@ -539,6 +552,21 @@ async fn the_system_servers_are_read_again_when_an_inherited_start_fails_after_c
         let fd: OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
         assert!(engine.start_inherited_tun(fd, inherited()).await.is_err());
         assert!(lock(&platform.tun_dns).is_empty());
+    })
+    .await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn network_change_refreshes_system_servers_and_keeps_published_dns() {
+    reads_the_system_servers_again(true, async |engine, platform| {
+        let published = lock(&platform.tun_dns)[0];
+        lock(&platform.servers).insert(0, SocketAddr::new(published, 53));
+        engine.network_changed();
+        assert_eq!(
+            *lock(&platform.tun_dns),
+            [IpAddr::from(Ipv4Addr::new(198, 18, 0, 2))]
+        );
     })
     .await;
 }

@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use concord_common::addr::unmap;
+use concord_common::addr::{unmap, unmap_socket};
 use concord_common::packet::SendFuture;
 use concord_common::sync::lock;
 use concord_common::waiters::{Ticket, Waiters, send_future};
@@ -20,7 +20,7 @@ use tokio::time::Instant;
 
 use crate::accept::next_backoff;
 use crate::bind::{bind_udp_ephemeral, ephemeral_addr};
-use crate::ctx::{LanCheck, ListenCtx, Live, Peer, unmap_addr};
+use crate::ctx::{LanCheck, ListenCtx, Peer, Slot};
 use crate::listener::Service;
 use crate::socks5::{
     MAX_UDP_HEADER, REP_ADDRESS_TYPE_NOT_SUPPORTED, REP_COMMAND_NOT_SUPPORTED, REP_GENERAL_FAILURE,
@@ -80,9 +80,16 @@ fn open_assoc(handler: Arc<dyn FlowHandler>) -> Arc<dyn UdpAssoc> {
         .unwrap_or_else(|| Arc::new(BoundHandler(handler)))
 }
 
+struct Active {
+    deadline: Instant,
+    /// The source of the latest admitted datagram, where replies go, as sing's
+    /// `serverPacketConn` keeps it (`common/bufio/bind.go:135-151`).
+    client: Option<SocketAddr>,
+}
+
 struct RelayOut {
     socket: Weak<UdpSocket>,
-    deadline: Mutex<Instant>,
+    active: Mutex<Active>,
     waiters: Waiters,
     want_write: Notify,
     tunnel_assoc: Arc<dyn UdpAssoc>,
@@ -96,7 +103,10 @@ impl RelayOut {
     fn new(socket: &Arc<UdpSocket>, tunnel_assoc: Arc<dyn UdpAssoc>) -> Arc<Self> {
         Arc::new(Self {
             socket: Arc::downgrade(socket),
-            deadline: Mutex::new(idle_deadline()),
+            active: Mutex::new(Active {
+                deadline: idle_deadline(),
+                client: None,
+            }),
             waiters: Waiters::default(),
             want_write: Notify::new(),
             tunnel_assoc,
@@ -106,31 +116,32 @@ impl RelayOut {
     /// An expired deadline refuses every send and datagram, so it is set before the tunnel side
     /// is closed; taking the lock also waits out a send in progress.
     fn stop(&self) {
-        *lock(&self.deadline) = Instant::now();
+        lock(&self.active).deadline = Instant::now();
         self.tunnel_assoc.close();
         self.waiters.wake_all();
     }
 
     async fn idle_expired(&self) {
         loop {
-            let deadline = *lock(&self.deadline);
+            let deadline = lock(&self.active).deadline;
             tokio::time::sleep_until(deadline).await;
-            if self.active_deadline().is_none() {
+            if self.active().is_none() {
                 return;
             }
         }
     }
 
-    fn try_admit(&self) -> bool {
-        self.active_deadline().is_some_and(|mut deadline| {
-            *deadline = idle_deadline();
+    fn try_admit(&self, from: SocketAddr) -> bool {
+        self.active().is_some_and(|mut active| {
+            active.deadline = idle_deadline();
+            active.client = Some(from);
             true
         })
     }
 
-    fn active_deadline(&self) -> Option<MutexGuard<'_, Instant>> {
-        let deadline = lock(&self.deadline);
-        (Instant::now() < *deadline).then_some(deadline)
+    fn active(&self) -> Option<MutexGuard<'_, Active>> {
+        let active = lock(&self.active);
+        (Instant::now() < active.deadline).then_some(active)
     }
 
     fn poll_send(
@@ -138,10 +149,12 @@ impl RelayOut {
         cx: &mut Context<'_>,
         ticket: Option<&mut Ticket>,
         data: &[u8],
-        target: SocketAddr,
     ) -> Poll<io::Result<()>> {
-        let Some(mut deadline) = self.active_deadline() else {
+        let Some(mut active) = self.active() else {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        };
+        let Some(target) = active.client else {
+            return Poll::Ready(Err(io::ErrorKind::NotConnected.into()));
         };
         let Some(socket) = self.socket.upgrade() else {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
@@ -151,10 +164,10 @@ impl RelayOut {
             notify_writer = self.waiters.register(ticket, cx.waker());
         });
         if matches!(poll, Poll::Ready(Ok(()))) {
-            *deadline = idle_deadline();
+            active.deadline = idle_deadline();
         }
         drop(socket);
-        drop(deadline);
+        drop(active);
         if notify_writer {
             self.want_write.notify_one();
         }
@@ -175,7 +188,6 @@ impl RelayOut {
 
 struct SocksUdpReply {
     out: Weak<RelayOut>,
-    client: SocketAddr,
 }
 
 impl UdpReply for SocksUdpReply {
@@ -213,7 +225,7 @@ impl SocksUdpReply {
         let mut writer = Writer::new(packet.prepend(header));
         writer.put(&[0, 0, 0]);
         write_addr(&mut writer, from);
-        out.poll_send(cx, ticket, packet.as_slice(), self.client)
+        out.poll_send(cx, ticket, packet.as_slice())
     }
 }
 
@@ -259,11 +271,6 @@ impl ExpectedClient {
             Self::Exact { ip: eip, port: ep } => ip == eip && port == ep,
         }
     }
-}
-
-enum AssocState {
-    Pending(ExpectedClient),
-    Bound(Arc<SocksUdpReply>),
 }
 
 fn resolve_declared_endpoint(
@@ -318,40 +325,41 @@ fn resolve_declared_endpoint(
 }
 
 struct SocksAssoc {
+    /// The port the association was opened on: its LAN lists in force admit each datagram, and
+    /// none once it is retired, as no datagram reaches a closed mihomo listener.
+    port: Arc<Slot>,
     conn: u64,
     ctx: Arc<ListenCtx>,
     inbound: InboundInfo,
     lan: LanCheck,
-    state: AssocState,
+    expected: ExpectedClient,
+    reply: Option<Arc<dyn UdpReply>>,
 }
 
 impl SocksAssoc {
     fn admit(&mut self, mut packet: PacketBuf, from: SocketAddr, out: &Arc<RelayOut>) {
-        let src = unmap_addr(from);
-        if !self.lan.allows(&self.ctx.shared.policy(), src.ip()) {
+        let src = unmap_socket(from);
+        let Some(live) = self.port.admitting() else {
+            return;
+        };
+        if !self.lan.allows(&live.udp.snapshot.policy, src.ip()) {
             return;
         }
-        let reply = match &self.state {
-            AssocState::Pending(exp) if exp.matches(src.ip(), src.port()) => None,
-            AssocState::Bound(reply) if from == reply.client => Some(reply.clone()),
-            _ => return,
-        };
+        if !self.expected.matches(src.ip(), src.port()) {
+            return;
+        }
         let Some((dst, header)) = decode_udp(packet.as_slice()) else {
             return;
         };
-        if !out.try_admit() {
+        if !out.try_admit(from) {
             return;
         }
         packet.consume(header);
-        let reply = reply.unwrap_or_else(|| {
-            let reply = Arc::new(SocksUdpReply {
+        let reply = self.reply.get_or_insert_with(|| {
+            Arc::new(SocksUdpReply {
                 out: Arc::downgrade(out),
-                client: from,
-            });
-            self.state = AssocState::Bound(reply.clone());
-            reply
+            })
         });
-        let reply: Arc<dyn UdpReply> = reply;
         let flow = UdpFlow {
             inbound: &self.inbound,
             src,
@@ -360,7 +368,7 @@ impl SocksAssoc {
             dscp: 0,
         };
         out.tunnel_assoc
-            .handle(flow, UdpPayload::Owned(packet), &reply);
+            .handle(flow, UdpPayload::Owned(packet), reply);
     }
 
     async fn receive(&mut self, socket: &UdpSocket, out: &Arc<RelayOut>) {
@@ -421,12 +429,13 @@ pub(crate) struct DedicatedRelay {
 
 impl DedicatedRelay {
     pub(crate) fn open(
-        live: &Live,
+        port: &Arc<Slot>,
         peer: &Peer,
         bind_local: SocketAddr,
         declared: &UdpBindTarget,
         auth: Authenticated,
     ) -> Result<Self, OpenAssocError> {
+        let live = port.admitting().ok_or(OpenAssocError::NotAllowed)?;
         if !matches!(
             &*live.service,
             Service::Socks { udp: true, .. } | Service::Mixed { udp: true, .. }
@@ -451,6 +460,7 @@ impl DedicatedRelay {
             bind_udp_ephemeral(relay_target, live.mark).map_err(OpenAssocError::Bind)?;
         Ok(DedicatedRelay {
             assoc: SocksAssoc {
+                port: port.clone(),
                 conn: next_conn(),
                 ctx: live.udp.clone(),
                 inbound: live.udp.inbound_for(
@@ -459,7 +469,8 @@ impl DedicatedRelay {
                     &auth.into_client(),
                 ),
                 lan,
-                state: AssocState::Pending(expected),
+                expected,
+                reply: None,
             },
             socket: Arc::new(socket),
             relay_local,
@@ -548,21 +559,18 @@ mod tests {
         spec: &ListenSpec,
         handler: Arc<dyn concord_common::FlowHandler>,
         gate: AssocGate,
-    ) -> Live {
-        let shared = Arc::new(crate::ctx::Shared::new(Policy::from_spec(spec)));
-        shared.publish(Arc::new(crate::ctx::Snapshot {
+    ) -> Arc<Slot> {
+        let snapshot = Arc::new(crate::ctx::Snapshot {
             handler,
             policy: Arc::new(Policy::from_spec(spec)),
             tls: None,
-        }));
-        let snapshot = shared.load();
+        });
         let ctx = Arc::new(ListenCtx {
-            shared: shared.clone(),
             snapshot: snapshot.clone(),
             name: Arc::from("test"),
             special: None,
         });
-        Live {
+        let live = crate::ctx::Live {
             tcp: ctx.clone(),
             udp: ctx,
             auth: Auth::Global,
@@ -578,7 +586,9 @@ mod tests {
                 handler: snapshot.handler.clone(),
                 tasks: Tasks::current(Default::default(), Default::default()),
             }),
-        }
+        };
+        let retired = tokio_util::sync::CancellationToken::new();
+        Arc::new(crate::ctx::Slot::new(Arc::new(live), retired))
     }
 
     fn relay(handler: &Arc<impl FlowHandler + 'static>) -> (DedicatedRelay, AssocGate) {
@@ -791,15 +801,15 @@ mod tests {
         let (packet, from) = receive_packet(&relay.socket).await;
         pause();
         advance(ASSOC_IDLE_TIMEOUT).await;
-        let original = *lock(&out.deadline);
+        let original = lock(&out.active).deadline;
         relay.assoc.admit(packet, from, &out);
-        assert!(matches!(relay.assoc.state, AssocState::Pending(_)));
-        assert_eq!(*lock(&out.deadline), original);
+        assert!(lock(&out.active).client.is_none());
+        assert_eq!(lock(&out.active).deadline, original);
         assert_eq!(capture.packets.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
-    async fn invalid_packets_do_not_claim_port_or_refresh_while_valid_packets_extend_timeout() {
+    async fn invalid_packets_neither_steer_replies_nor_refresh_while_valid_ones_do_from_any_port() {
         let capture = Arc::new(Capture::default());
         let (mut relay, _) = relay(&capture);
         let out = RelayOut::new(&relay.socket, open_assoc(capture.clone()));
@@ -814,19 +824,26 @@ mod tests {
         let (other_port, _) = receive_packet(&relay.socket).await;
 
         pause();
-        let initial = *lock(&out.deadline);
+        let initial = lock(&out.active).deadline;
         advance(Duration::from_secs(200)).await;
         relay.assoc.admit(invalid, bad_addr, &out);
-        assert_eq!(*lock(&out.deadline), initial);
-        assert!(matches!(relay.assoc.state, AssocState::Pending(_)));
+        assert_eq!(lock(&out.active).deadline, initial);
+        assert!(lock(&out.active).client.is_none());
 
         relay.assoc.admit(valid, good_addr, &out);
-        let extended = *lock(&out.deadline);
-        assert_eq!(extended, Instant::now() + ASSOC_IDLE_TIMEOUT);
+        assert_eq!(
+            lock(&out.active).deadline,
+            Instant::now() + ASSOC_IDLE_TIMEOUT
+        );
+        assert_eq!(lock(&out.active).client, Some(good_addr));
         advance(Duration::from_secs(1)).await;
         relay.assoc.admit(other_port, bad_addr, &out);
-        assert_eq!(*lock(&out.deadline), extended);
-        assert_eq!(capture.packets.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            lock(&out.active).deadline,
+            Instant::now() + ASSOC_IDLE_TIMEOUT
+        );
+        assert_eq!(lock(&out.active).client, Some(bad_addr));
+        assert_eq!(capture.packets.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -883,9 +900,9 @@ mod tests {
 
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let out = RelayOut::new(&socket, open_assoc(Arc::new(Capture::default())));
+        lock(&out.active).client = Some("127.0.0.1:9".parse().unwrap());
         let reply = SocksUdpReply {
             out: Arc::downgrade(&out),
-            client: "127.0.0.1:9".parse().unwrap(),
         };
         socket.writable().await.unwrap();
         let _ = socket.try_io(tokio::io::Interest::WRITABLE, || {
@@ -922,9 +939,9 @@ mod tests {
                 self.close_calls.fetch_add(1, Ordering::SeqCst);
                 let out = lock(&self.out).upgrade().unwrap();
                 let cx = &mut Context::from_waker(Waker::noop());
-                let target = "127.0.0.1:53".parse().unwrap();
+                lock(&out.active).client = Some("127.0.0.1:53".parse().unwrap());
                 assert!(matches!(
-                    out.poll_send(cx, None, b"late", target),
+                    out.poll_send(cx, None, b"late"),
                     Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::BrokenPipe
                 ));
             }
@@ -994,7 +1011,7 @@ mod tests {
             let live = live.clone();
             async move {
                 crate::socks::handle_socks5(
-                    &live,
+                    (&live, &live.load()),
                     server,
                     unbindable,
                     unbindable.local,
@@ -1023,7 +1040,15 @@ mod tests {
         let task1 = tokio::spawn({
             let live = live.clone();
             async move {
-                crate::socks::handle_socks5(&live, srv1, peer, peer.local, creds, permit).await
+                crate::socks::handle_socks5(
+                    (&live, &live.load()),
+                    srv1,
+                    peer,
+                    peer.local,
+                    creds,
+                    permit,
+                )
+                .await
             }
         });
         ctrl1.write_all(&req).await.unwrap();
@@ -1047,7 +1072,15 @@ mod tests {
         let task2 = tokio::spawn({
             let live = live.clone();
             async move {
-                crate::socks::handle_socks5(&live, srv2, peer, peer.local, creds, permit).await
+                crate::socks::handle_socks5(
+                    (&live, &live.load()),
+                    srv2,
+                    peer,
+                    peer.local,
+                    creds,
+                    permit,
+                )
+                .await
             }
         });
         ctrl2.write_all(&req).await.unwrap();
@@ -1067,7 +1100,15 @@ mod tests {
         let task3 = tokio::spawn({
             let live = live.clone();
             async move {
-                crate::socks::handle_socks5(&live, srv3, peer, peer.local, creds, permit).await
+                crate::socks::handle_socks5(
+                    (&live, &live.load()),
+                    srv3,
+                    peer,
+                    peer.local,
+                    creds,
+                    permit,
+                )
+                .await
             }
         });
         ctrl3.write_all(&req).await.unwrap();

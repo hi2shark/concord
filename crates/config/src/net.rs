@@ -1,68 +1,9 @@
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::str::FromStr;
 
 use crate::error::{ConfigError, Result};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct IpCidr {
-    pub addr: IpAddr,
-    pub prefix: u8,
-}
-
-impl IpCidr {
-    pub fn parse(text: &str) -> Option<IpCidr> {
-        concord_common::cidr::parse_prefix(text).map(|(addr, prefix)| IpCidr { addr, prefix })
-    }
-
-    pub fn is_ipv4(&self) -> bool {
-        self.addr.is_ipv4()
-    }
-
-    pub fn covers_everything(&self) -> bool {
-        self.prefix == 0
-    }
-
-    pub fn contains(&self, ip: IpAddr) -> bool {
-        match (self.addr, ip) {
-            (IpAddr::V4(net), IpAddr::V4(ip)) => {
-                mask_v4(u32::from(net), self.prefix) == mask_v4(u32::from(ip), self.prefix)
-            }
-            (IpAddr::V6(net), IpAddr::V6(ip)) => {
-                mask_v6(u128::from(net), self.prefix) == mask_v6(u128::from(ip), self.prefix)
-            }
-            _ => false,
-        }
-    }
-}
-
-fn mask_v4(bits: u32, prefix: u8) -> u32 {
-    match prefix {
-        0 => 0,
-        p => bits & (u32::MAX << (32 - u32::from(p.min(32)))),
-    }
-}
-
-fn mask_v6(bits: u128, prefix: u8) -> u128 {
-    match prefix {
-        0 => 0,
-        p => bits & (u128::MAX << (128 - u32::from(p.min(128)))),
-    }
-}
-
-impl fmt::Display for IpCidr {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/{}", self.addr, self.prefix)
-    }
-}
-
-impl FromStr for IpCidr {
-    type Err = ConfigError;
-
-    fn from_str(text: &str) -> Result<Self> {
-        parse_cidr(text)
-    }
-}
+pub use concord_common::cidr::IpCidr;
 
 pub fn parse_cidr(text: &str) -> Result<IpCidr> {
     IpCidr::parse(text.trim())
@@ -137,10 +78,6 @@ pub fn parse_port_ranges(text: &str) -> Result<Vec<PortRange>> {
         .into_iter()
         .map(|(start, end)| PortRange { start, end })
         .collect())
-}
-
-pub fn is_ip(text: &str) -> bool {
-    text.parse::<IpAddr>().is_ok()
 }
 
 pub fn listen_address(address: &str) -> Option<SocketAddr> {

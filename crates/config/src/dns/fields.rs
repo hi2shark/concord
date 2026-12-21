@@ -1,7 +1,7 @@
 use super::{
     CacheAlgorithm, DnsConfig, IpCidr, Upstream, check_domain, cidr_entry, fallback,
     only_set_aside, overlay, parse_enhanced, parse_filter_mode, parse_policy, parse_upstream,
-    parse_upstreams, with_system,
+    parse_upstreams,
 };
 use crate::Map;
 use crate::error::{ConfigError, Result};
@@ -13,7 +13,6 @@ use crate::shape::{Deferred, Judge};
 pub(crate) struct DnsFields {
     scalars: DnsConfig,
     nameserver: Vec<String>,
-    append_system: bool,
     proxy_server_nameserver: Vec<String>,
     direct_nameserver: Vec<String>,
     default_nameserver: Vec<String>,
@@ -115,8 +114,6 @@ impl DnsFields {
             ..DnsConfig::default()
         };
         let nameserver = judge.read(&mut f, "nameserver", plain, Fields::strings)?;
-        let append_system =
-            judge.read(&mut f, "append-system", MihomoType::Absent, Fields::boolean)?;
         let fallback = judge.read(&mut f, "fallback", plain, Fields::strings)?;
         let filter_judge = Judge::new(
             "dns",
@@ -128,7 +125,7 @@ impl DnsFields {
             None => Ok(FilterFields::default()),
         };
         if let Err(err) = &fallback_filter
-            && asks_fallback(&fallback, &nameserver, append_system)
+            && asks_fallback(&fallback, &nameserver)
         {
             return Err(err.clone());
         }
@@ -153,7 +150,6 @@ impl DnsFields {
             fake_ip_range: judge.read(&mut f, "fake-ip-range", plain, Fields::string)?,
             fake_ip_range6: judge.read(&mut f, "fake-ip-range6", plain, Fields::string)?,
             nameserver,
-            append_system,
             fallback,
             fallback_filter,
             deferred: judge.finish(),
@@ -173,8 +169,7 @@ impl DnsFields {
             return Err(err);
         }
         let mut notes = Vec::new();
-        let nameserver_text = with_system(self.nameserver, self.append_system);
-        if self.scalars.enable && nameserver_text.is_empty() {
+        if self.scalars.enable && self.nameserver.is_empty() {
             return Err(ConfigError::new(
                 "if DNS configuration is turned on, NameServer cannot be empty",
             ));
@@ -185,8 +180,8 @@ impl DnsFields {
                 "if “respect-rules” is turned on, “proxy-server-nameserver” cannot be empty",
             ));
         }
-        dns.nameserver = parse_upstreams(&nameserver_text, "dns.nameserver", &mut notes)?;
-        dns.fallback = fallback(&self.fallback, &nameserver_text, &mut notes)?;
+        dns.nameserver = parse_upstreams(&self.nameserver, "dns.nameserver", &mut notes)?;
+        dns.fallback = fallback(&self.fallback, &self.nameserver, &mut notes)?;
         dns.nameserver_policy = parse_policy(
             self.nameserver_policy.as_ref(),
             "dns.nameserver-policy",
@@ -231,9 +226,8 @@ impl DnsFields {
 }
 
 /// Whether the load keeps a fallback, the only case in which the filter's keys are read.
-fn asks_fallback(fallback: &[String], nameserver: &[String], append_system: bool) -> bool {
-    let set_aside = only_set_aside(&with_system(nameserver.to_vec(), append_system));
-    !fallback.is_empty() && !set_aside
+fn asks_fallback(fallback: &[String], nameserver: &[String]) -> bool {
+    !fallback.is_empty() && !only_set_aside(nameserver)
 }
 
 fn default_nameservers(texts: &[String], notes: &mut Vec<Ignored>) -> Result<Vec<Upstream>> {
@@ -247,7 +241,7 @@ fn default_nameservers(texts: &[String], notes: &mut Vec<Ignored>) -> Result<Vec
     for (index, text) in texts.iter().enumerate().filter(asked) {
         if !parse_upstream(text)?.is_pure_ip() {
             return Err(ConfigError::new(format!(
-                "dns.default-nameserver[{index}]: default nameserver should be pure IP"
+                "dns.default-nameserver[{index}]: default nameserver should be pure IP: {text}"
             )));
         }
     }

@@ -14,7 +14,6 @@ doctest = false
 [features]
 # Answers `debug.crash`, which aborts the process; release packages leave it out.
 debug = []
-external-ui = ["concord-engine/external-ui"]
 
 [dependencies]
 concord-common = { workspace = true, features = ["io"] }
@@ -31,7 +30,7 @@ tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 async-trait = { workspace = true }
-concord-engine = { workspace = true, features = ["test-support"] }
+concord-engine = { workspace = true, features = ["script", "test-support"] }
 serde = { workspace = true }
 concord-test-support = { workspace = true }
 concord-platform = { workspace = true }

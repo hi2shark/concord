@@ -42,6 +42,10 @@ Concord loads the profile, opens the listeners it declares (`mixed-port`, `port`
 
 TUN needs the privileges the platform requires to create a device and change routes.
 
+On Windows the TUN adapter's GUID is derived from its name, as in mihomo and sing-box, so Windows keeps one network
+profile for it across restarts. Profiles that older Concord builds left behind with a random GUID each time
+(`Network 2`, `Network 3`, and so on) are not removed.
+
 ### Running As A Server
 
 A profile whose `listeners` declare protocol servers runs as a server with the same command; there is no separate
@@ -103,6 +107,108 @@ files a line names are checked when the section is applied.
 
 On macOS and Linux, SIGHUP reads the profile again. A profile that fails validation leaves the running configuration
 in place, and the error is logged.
+
+## Making A Profile From A Recipe
+
+A recipe says how a profile is made from one you do not edit, such as a subscription: which file is the source, what
+the source may set, a script that rewrites it and a patch laid over the result. A file whose only top-level key is
+`compose` is a recipe, and `concord run -c` runs the profile it makes:
+
+```yaml
+compose:
+  source:
+    path: subscription.yaml   # relative paths are read from the recipe file's directory
+    inbounds: false           # disable extra inbound services after the script
+    system: false             # block firewall and clock changes and extra trusted certificates
+  script: rename.js
+  providers: providers/subscription
+  patch:
+    - { op: replace, path: /mode, value: rule }
+    - { op: merge, path: /dns, value: { ipv6: false, nameserver: [223.5.5.5] } }
+    - { op: prepend, path: /rules, value: ["DOMAIN-SUFFIX,example.com,DIRECT"] }
+```
+
+The steps run in this order, and a step that fails names itself and the place at fault:
+
+1. The core reads the source. An empty source fails.
+2. If there is a script, its `main(config)` sees the source before restrictions, as JSON with rules as a list and
+   missing sections as empty ones. It returns a profile or nothing to keep the original. It has `console` and no
+   access to files or the network. The core then applies the source permissions once to the resulting profile.
+
+   - `inbounds: false` turns off `listeners`, `tunnels`, `ss-config`, `vmess-config`, `tuic-server` and the tailnet
+     inbound. It leaves `port`, `socks-port`, `mixed-port`, `redir-port`, `tproxy-port` and `dns.listen` in place.
+   - `system: false` turns off `iptables` and `ntp.write-to-system` and drops `tls.custom-certificates`.
+   - Both permissions default to `true`. The patch can set its own values. The inbound count covers suppressed
+     listeners and tunnels by entry, each nonempty server URL, an enabled TUIC server and an active tailnet
+     inbound. Replacing or deleting a setting or its parent in the patch removes its count. Appending new entries
+     leaves the count of suppressed entries intact. Safe mode reports its changes separately.
+3. `providers` gives each proxy and rule provider read from a URL or a file a file of its own in that directory, so the
+   source cannot choose where the core writes.
+4. The patch is applied, entry by entry, each at a JSON Pointer (RFC 6901: `/dns/nameserver-policy/+.lan`, with
+   `~1` for a `/` and `~0` for a `~` in a key, and `/proxies/0` for the first item of a list). The empty pointer is the whole profile,
+   which only `replace` and `merge` take. An index is a number without leading zeros that names an item already
+   there; `-`, which RFC 6902 reads as the end of a list, is not taken, as `append` says that:
+
+   | `op` | does |
+   |---|---|
+   | `replace` | sets the value, making the mappings on the way |
+   | `merge` | takes a mapping and merges it as RFC 7386 does: `null` removes a key, a mapping merges, anything else replaces, an outbound reference included |
+   | `fill` | takes no value and supplies the Core default only for a missing key. An explicit `null` or empty list stays. A path with no default is an error |
+   | `delete` | removes the value; a missing one is left alone |
+   | `prepend`, `append` | adds the items of `value` before or after those of a list |
+
+5. With `host-effects: false` the profile leaves the device's network as it was: TUN, the external controller,
+   `listeners`, `tunnels`, `ss-config`, `vmess-config`, `tuic-server`, the tailnet inbound, `iptables`,
+   `ntp.write-to-system` and `dns.listen` are turned off whoever set them. The plain proxy ports stay, as they take
+   only the connections an app is pointed at, and so do the certificates `tls` trusts, which only the core's own TLS
+   connections use; `system: false` drops a source's. This is the safe mode for a profile that broke the device's
+   network.
+
+An entry may carry a condition, which reads the profile as the entries before it left it. A path that leads nowhere
+reads as `null`, and an outbound reference an entry wrote reads as it was written.
+This one gives a source that has no DNS a default one and leaves a source that has its own alone:
+
+```yaml
+    - op: replace
+      path: /dns
+      value: { enable: true, enhanced-mode: fake-ip, nameserver: [223.5.5.5, "system://"] }
+      if: { path: /dns/enable, is-not: true }
+```
+
+`if` takes `is` or `is-not`, and nothing more: no and, no or.
+
+A patch that sends traffic to an outbound the source may not have names candidates instead, and the first the
+profile defines is taken:
+
+```yaml
+    - op: prepend
+      path: /rules
+      value:
+        - { rule: "DOMAIN-SUFFIX,video.example", outbound: [Streaming, Proxy], otherwise: match }
+    - op: replace
+      path: /mesh/tailscale/dialer-proxy
+      value: { outbound: [Relay] }
+```
+
+References are resolved once the whole patch has run, against the proxies and groups the profile then has and the
+built-in outbounds; `TAILSCALE` counts while the profile turns the tailnet on. `otherwise` names the outbound to take
+when no candidate exists; `match` takes the one the source's last `MATCH` rule sends to, as the source was before the
+patch, or `DIRECT` without one. With no `otherwise` the rule or the key is dropped. A reference stands as the value of
+a key or as an item of `/rules`, never inside another list. References are Concord's own: only a value a patch entry
+writes is read as one, and it moves or goes with the value that holds it; a mapping in the source or a script's output
+that looks like one is an ordinary value. An entry may merge into a reference or edit a path below it, such as
+`/rules/0/outbound/0`, like any other value. After each entry, the place it edited is a reference when it is whole: a
+`/rules` item with `rule` and a non-empty `outbound`, or a key's value with a non-empty `outbound`. A place left with
+`otherwise` but no `outbound`, or a `/rules` item with `outbound` but no `rule`, fails the patch at that entry.
+
+`concord run --compose tweaks.yaml` sets a recipe file's fields over the one `-c` names; when `-c` names a profile, it
+is the source. `concord -t` checks what a recipe file makes. A recipe that makes nothing, or a profile that does not
+load, is reported with the step at fault; on a reload the running configuration stays, and at start the core runs
+the built-in default, which the controller can replace. A recipe sent over the control connection reads relative
+paths from the home directory. A host sets a recipe with `config.apply` and changes part of it with `config.compose`,
+and a field it gives replaces the one in force, the patch as a whole list; a recipe set that way stays in force over
+the file and `--compose` when SIGHUP reads them again. What a recipe turned off and the references it dropped come back with the apply;
+`profile.preview` shows what a recipe makes without applying it.
 
 ## Smart Groups
 
@@ -170,7 +276,22 @@ which defaults to the `MetaCubeX/meta-rules-dat` releases. Files placed there be
 ## Dashboards
 
 The profile's `external-controller` and `secret` serve the Clash REST API, so dashboards such as metacubexd, zashboard
-and yacd connect as they do to other Clash cores. [compatibility.md](compatibility.md) lists the endpoints that differ.
+and yacd connect as they do to other Clash cores. The controller moves with each profile the core loads, except one a
+dashboard asks it to reload, which leaves the controller where it is, as mihomo does. [compatibility.md](compatibility.md) lists the endpoints that differ.
+
+`concord run` can serve the dashboard itself. Unpack a dashboard's static build into a directory inside the home
+directory and point `external-ui` at it:
+
+```yaml
+external-controller: 127.0.0.1:9090
+secret: change-me
+external-ui: ui
+```
+
+With the files in `~/.config/concord/ui`, open `http://127.0.0.1:9090/ui/`. Concord does not download a dashboard.
+Everything in the directory is readable without the `secret`, so keep nothing else in it: pointing `external-ui` at
+the home directory itself serves `config.yaml`, with the `secret` in it. The API still requires the `secret`. The
+directory cannot pass through a symlink.
 
 ## Embedding
 

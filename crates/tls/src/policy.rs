@@ -71,9 +71,8 @@ impl CertPolicy {
             .as_deref()
             .filter(|name| !name.is_empty())
             .map(|name| {
-                ServerName::try_from(name.to_owned()).map_err(|_| {
-                    TlsError::Config("invalid name-cert-verify: not a server name".to_string())
-                })
+                ServerName::try_from(name.to_owned())
+                    .map_err(|_| TlsError::Config(format!("invalid name-cert-verify {name:?}")))
             })
             .transpose()?;
         if pin.is_none() && (name_verify.is_some() || !options.skip_cert_verify) {
@@ -132,6 +131,17 @@ impl CertPolicy {
             return Ok(());
         }
         self.verify_path(chain, self.trust.anchors(), server_name, now)
+    }
+
+    /// A rejected ECH offer's outer handshake: its `retry_configs` choose who later dials
+    /// encrypt their hello to, so no node setting stands in for this check, as in Go.
+    pub(crate) fn verify_public_name(
+        &self,
+        chain: &[CertificateDer<'_>],
+        public_name: &ServerName<'_>,
+        now: UnixTime,
+    ) -> Result<(), TlsError> {
+        self.verify_path(chain, self.trust.anchors(), public_name, now)
     }
 
     fn verify_pin(

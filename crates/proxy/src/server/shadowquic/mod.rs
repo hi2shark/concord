@@ -153,6 +153,7 @@ impl ShadowQuic {
                 initial_mtu: None,
                 mtu_discovery_upper_bound: None,
                 congestion: Some(congestion),
+                limit: None,
             }
             .build(),
         );

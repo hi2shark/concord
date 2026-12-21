@@ -115,6 +115,9 @@ fn driver(write: Write) -> (Driver<Recorder>, Arc<Log>) {
     };
     let driver = Driver::new(
         StackOptions::new(tasks),
+        super::QueueBudget::split(&Default::default(), 1)
+            .unwrap()
+            .remove(0),
         device,
         Arc::new(Idle),
         QueueRole::Single,

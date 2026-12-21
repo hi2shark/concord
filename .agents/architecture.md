@@ -33,7 +33,8 @@ The exact edges are in `xtask/src/layers.rs`. From the bottom up:
 | Edges | `inbound`, `tun`, `mitm` | mixed/http/socks/redir/tproxy listeners, a profile's named listeners and tunnels, and the sockets protocol servers run on; TUN device, routes and stack driver; MITM, scripts, capture |
 | Root | `engine` | Composition, lifecycle, apply, background tasks, state that outlives a config |
 | Control | `proto`, `api`, `controller`, `rpc`, `ipc`, `ffi` | Wire types and registry; one typed function per method; the Clash REST and WebSocket API for dashboards; JSON-RPC; socket framing and handshake; the C ABI |
-| Binaries | `bins/desktop`, `bins/android` | The `concord` executable and the C ABI `cdylib` `libconcord.so` |
+| Embedding | `embed` | Runtime, engine and control assembled for a host's process, and the once-per-process start the in-process binaries share |
+| Binaries | `bins/desktop`, `bins/android`, `bins/ios`, `bins/ohos` | The `concord` executable, the C ABI `cdylib`s shipped as `libconcord.so` and the C ABI `staticlib` `libconcord_ios.a` |
 
 Inversions that keep it acyclic: inbound and tun hand flows to the tunnel through `FlowHandler`; proxy dials named
 nodes (`dialer-proxy` may name a group) through `NodeDialer`; DNS dials through the tunnel with `dns::UpstreamTunnel`,
@@ -92,8 +93,9 @@ destination) are routed once, and sessions keyed by (source, outbound) are share
 own rule while the external mapping stays endpoint-independent. A protocol that can reach only one destination per
 session (plain vmess) adds the destination to the session key. One connection record per session. A task that runs
 only while there is UDP traffic sweeps idle flows and sessions once a second, and the NAT clock counts its ticks. A
-full flow table evicts the least recently active entry on each insert (as sing-tun's freelru does) from queues kept
-per sweep tick, moving the flows found active since to their newer tick, so a port scan does not rescan it for every
+flow's idle limit comes from its first datagram or else its destination port (`udp/idle.rs`); a session keeps the
+longest limit of any flow bound to it since it was made. A full flow table evicts the least recently active entry on
+each insert (as sing-tun's freelru does) from queues kept per sweep tick, moving the flows found active since to their newer tick, so a port scan does not rescan it for every
 new flow. One eviction can move every entry first, under the queues' lock.
 
 The TUN driver hands each receive round to the tunnel as one batch (`udp/batch.rs`). Inside a `BatchRound`, datagrams
@@ -194,18 +196,16 @@ The control plane is layered: `proto` (types, errors, the method registry with e
 a Unix socket, named pipe or loopback port) or `ffi` (C ABI for in-process hosts). Core work never blocks on event
 delivery.
 
-## Pending Restructure
-
-Nothing is open.
+## Settled Decisions
 
 `quic/src/congestion.rs` and `quic/src/socket.rs` already use `concord_common::sync::lock`.
 mieru's and AmneziaWG's `invalid` add a protocol prefix and stay local.
 
-Settled, not pending: `ss::crypto::CryptoIo` and `SsKey` stay in `ss`, because Trojan's `ss` option is the Shadowsocks
+`ss::crypto::CryptoIo` and `SsKey` stay in `ss`, because Trojan's `ss` option is the Shadowsocks
 AEAD stream itself, not a general AEAD layer. The per-protocol counting nonces stay separate: mieru increments
 big-endian (`proxy/src/mieru/cipher.rs`), Snell little-endian (`proxy/src/snell/frame.rs`), VMess writes a 16-bit
 count over the first two IV bytes (`proxy/src/vmess/crypto.rs`), and REALITY XORs the TLS 1.3 sequence into the last
-eight (`tls/src/reality/schedule.rs`); each follows its protocol, so one helper would need a mode per caller.
+eight (`tls/src/tls13/schedule.rs`, which REALITY uses); each follows its protocol, so one helper would need a mode per caller.
 `net::relay`'s `Half` asks its streams for `tcp` and `direct` at each use rather than once per turn:
 `PeekedStream::tcp` and `direct` (`common/src/stream.rs`) turn from `None` to `Some` once the replayed head has been
 read inside the same `Half::poll` loop, and `RecordIo`'s `RecordReader::tcp` (`tls/src/record/recv.rs`) follows record

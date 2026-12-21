@@ -162,14 +162,13 @@ mod tests {
     use std::fs;
 
     fn collect_rs_sources(dir: &Path, out: &mut Vec<String>) {
-        for entry in fs::read_dir(dir).expect("read_dir") {
-            let path = entry.expect("dir entry").path();
-            if path.is_dir() {
-                collect_rs_sources(&path, out);
-            } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
-                out.push(fs::read_to_string(&path).expect("read rs source"));
-            }
-        }
+        let mut files = Vec::new();
+        crate::stream_policy::rust_files(dir, &mut files).expect("list rs sources");
+        out.extend(
+            files
+                .iter()
+                .map(|path| fs::read_to_string(path).expect("read rs source")),
+        );
     }
 
     fn count_fn_defs(sources: &[String], name: &str) -> usize {

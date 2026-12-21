@@ -295,7 +295,7 @@ fn global_vmess(username: String, uuid: String) -> ListenerKind {
 /// (`listener/shadowsocks/utils.go:51-63`): the scheme is not checked, and the user and
 /// secret are percent-decoded, a malformed escape refused.
 fn global_url(text: &str) -> Result<(String, String, Binds)> {
-    let invalid = || ConfigError::new("invalid listener url");
+    let invalid = || ConfigError::new(format!("invalid listener url {text}"));
     let (_, rest) = text.split_once("://").ok_or_else(invalid)?;
     let (userinfo, hosts) = rest.rsplit_once('@').ok_or_else(invalid)?;
     let (user, secret) = userinfo.split_once(':').ok_or_else(invalid)?;

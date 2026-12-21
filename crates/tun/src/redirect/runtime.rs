@@ -15,7 +15,6 @@ use tokio_util::sync::CancellationToken;
 use super::docker;
 use super::fw4;
 use super::iptables;
-use super::lease::Lease;
 use super::listener::{self, Handoff};
 use super::netfilter::Netfilter;
 use super::rules::{self, Inputs};
@@ -34,48 +33,26 @@ fn delete_table(netfilter: &Netfilter) -> io::Result<()> {
     }
 }
 
-/// What a TUN with `auto-route` does before it touches the host. One that will redirect gets the
-/// namespace's lease, and is refused while another has it. With the lease free, what a killed run
-/// left is removed, the table included, which below Linux 5.12 has no owner to go with.
-pub(crate) async fn claim(redirects: bool) -> io::Result<Option<Lease>> {
-    let lease = match Lease::take() {
-        Ok(Some(lease)) => lease,
-        Ok(None) if redirects => {
-            return Err(io::Error::new(
-                io::ErrorKind::AddrInUse,
-                "auto-redirect is already running in this network namespace",
-            ));
-        }
-        Ok(None) => return Ok(None),
-        Err(err) if redirects => return Err(err),
-        Err(err) => {
-            tracing::warn!("no auto-redirect rules of an earlier run were removed: {err}");
-            return Ok(None);
-        }
-    };
+/// What a TUN with `auto-route` clears before it touches the host: what a killed run left, the
+/// table included, which below Linux 5.12 has no owner to go with.
+pub(crate) async fn take_over() {
     if let Err(err) = Netfilter::open().and_then(|netfilter| delete_table(&netfilter)) {
         tracing::debug!("no auto-redirect table was removed: {err}");
     }
-    sweep(&lease).await;
-    Ok(redirects.then_some(lease))
+    sweep().await;
 }
 
-/// Removes what a run that was killed left outside of the nftables table, unless an
-/// `auto-redirect` is running here. The table is not touched: below Linux 5.12 it has no owner,
-/// and only a TUN that takes the routes over may remove it.
+/// Removes what a run that was killed left outside of the nftables table. The table is not
+/// touched: below Linux 5.12 it has no owner, and only a TUN that takes the routes over may
+/// remove it.
 pub(crate) async fn remove_stale() {
     // Every init comes here, and what an init can remove takes root.
-    if !concord_platform::runs_as_root() {
-        return;
-    }
-    match Lease::take() {
-        Ok(Some(lease)) => sweep(&lease).await,
-        Ok(None) => {}
-        Err(err) => tracing::warn!("no auto-redirect rules of an earlier run were removed: {err}"),
+    if concord_platform::runs_as_root() {
+        sweep().await;
     }
 }
 
-async fn sweep(_held: &Lease) {
+async fn sweep() {
     if let Err(err) = Netfilter::open().and_then(|netfilter| docker::remove(&netfilter, None)) {
         tracing::debug!("no Docker compatibility rule was removed: {err}");
     }

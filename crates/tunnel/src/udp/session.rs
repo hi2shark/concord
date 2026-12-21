@@ -93,7 +93,11 @@ pub(super) async fn session_for(
             .await
             .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?;
     };
-    let (started, before) = (Instant::now(), Before::now(inner, &runtime.outbounds));
+    let started = Instant::now();
+    let before = spec
+        .decision
+        .smart
+        .then(|| Before::now(inner, &runtime.outbounds));
     let (associated, target) = match associate(inner, runtime, spec).await {
         Ok(session) => session,
         Err(AssociateError::PreDial(err)) => return Err(err),
@@ -192,6 +196,7 @@ fn create(inner: &Arc<Inner>, keyed: Keyed<'_>, mut wire: PendingWire) -> Option
         restore: Restores::default(),
         flows: Mutex::new(Some(HashMap::new())),
         last_active: AtomicU32::new(now),
+        idle: AtomicU32::new(idle::ticks(idle::QUERY_IDLE)),
         overflow: Overflow::default(),
         ended: AtomicBool::new(false),
         replies: Mutex::new(None),
@@ -258,16 +263,18 @@ fn report_dial_failed(
     spec: &SessionSpec<'_>,
     err: &io::Error,
     started: Instant,
-    before: Before,
+    before: Option<Before>,
 ) {
     let (state, decision) = (spec.state, spec.decision);
-    before.report_to_smart(
-        inner,
-        &runtime.outbounds,
-        &decision.chain,
-        err,
-        started.elapsed(),
-    );
+    if let Some(before) = before {
+        before.report_to_smart(
+            inner,
+            &runtime.outbounds,
+            &decision.chain,
+            err,
+            started.elapsed(),
+        );
+    }
     runtime.outbounds.note_dial_failed(
         &decision.chain,
         decision.leaf.info().kind,

@@ -45,6 +45,16 @@ impl Windows {
             session,
         }
     }
+
+    pub(super) fn within(self, limit: Option<concord_common::H2WindowLimit>) -> Windows {
+        match limit {
+            Some(limit) => Windows {
+                stream: self.stream.min(limit.stream()),
+                session: self.session.min(limit.connection()),
+            },
+            None => self,
+        }
+    }
 }
 
 /// The weight octet of naiveproxy's CONNECT: weight 147, Chromium's for SPDY priority 3.

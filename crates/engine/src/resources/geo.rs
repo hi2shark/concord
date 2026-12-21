@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -70,6 +71,40 @@ impl GeoUrls {
             } = link;
         }
         true
+    }
+
+    /// What `links` changes, each file once under its own `geox-url` key: a link left empty
+    /// changes nothing, and an unknown key is left out.
+    pub fn changes(links: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+        let mut changes = BTreeMap::new();
+        for (kind, link) in links {
+            match GeoFile::from_kind(&kind.to_ascii_uppercase()) {
+                None => tracing::warn!("geox-url: unknown geo resource {kind:?}"),
+                Some(_) if link.is_empty() => {}
+                Some(file) => {
+                    changes.insert(file.kind().to_ascii_lowercase(), link.clone());
+                }
+            }
+        }
+        changes
+    }
+
+    /// These URLs with `changes`, as [`GeoUrls::changes`] makes them, set over them.
+    pub fn with(mut self, changes: &BTreeMap<String, String>) -> Self {
+        for (kind, link) in changes {
+            self.set(kind, link.clone());
+        }
+        self
+    }
+
+    /// Sets `changes` over the URLs `config` names, so a build fetches from them.
+    pub fn set_over(config: &mut GeoConfig, changes: &BTreeMap<String, String>) {
+        let urls = GeoUrls::from_config(config).with(changes);
+        *config = GeoConfig {
+            mmdb_url: urls.mmdb,
+            asn_url: urls.asn,
+            geosite_url: urls.geosite,
+        };
     }
 }
 
@@ -898,7 +933,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_install_reports_the_record_without_its_value() {
+    async fn a_failed_install_reports_the_record_and_its_reason() {
         let dir = tempfile::tempdir().unwrap();
         let events = Arc::new(Phases::default());
         let store = Arc::new(GeoStore::new(dir.path()));
@@ -912,7 +947,7 @@ mod tests {
         std::fs::write(store.path(GeoFile::GeoSite), site("CN", "a.cn")).unwrap();
         let _cn = store.site_slot("cn").unwrap();
 
-        let bad = Body(site("CN", "hunter2.cn."));
+        let bad = Body(site("CN", "b.cn."));
         geo.replace_invalid(GeoFile::GeoSite, &GeoUrls::default(), &bad)
             .await
             .unwrap_err();
@@ -920,11 +955,8 @@ mod tests {
         let Some(ResourcePhase::Failed(why)) = phases.last() else {
             panic!("{phases:?}");
         };
-        assert!(
-            why.contains("cn record 1: invalid Full: trailing dot"),
-            "{why}"
-        );
-        assert!(!why.contains("hunter2"), "{why}");
+        assert!(why.contains("cn record 1: invalid Full: "), "{why}");
+        assert!(why.contains("trailing dot is not allowed"), "{why}");
     }
 
     /// Installs `newer` as its own download starts, then answers with `older`.
