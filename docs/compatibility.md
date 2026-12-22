@@ -299,6 +299,14 @@ their names in the connection's chain. They are not listed among the proxies.
 Concord serves the Clash REST and WebSocket API, in mihomo's shapes, for dashboards such as metacubexd, zashboard and yacd, with the same
 paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differences:
 
+- The opt-in Cargo feature `loopback-control` adds a separate stats/control API on `concord run` only, mounted by
+  `--control-listen <ip:port>` on a literal loopback address. `--control-token-file <path>` or
+  `CONCORD_CONTROL_TOKEN` supplies its Bearer token; without one, any local process can control the core. It is not
+  Clash `external-controller`, emits no CORS allowances, and is omitted by default, embedded and static musl builds.
+  Its SSE `snapshot` frames carry the subscription snapshot; `event` frames carry raw event JSON, or
+  `{"data": <event>, "dropped": <n>}` when `n > 0`; `resync` frames carry `{}`.
+  `POST /rules/disable` enables rule stats lazily the first time it disables a rule, since Concord stores rule
+  disable flags inside `RuleStats`; `debug.crash` is disabled on `/rpc`, SSE, and `/ws` even in `debug` builds.
 - Not served, answered with status 501: `/restart`, `/upgrade` (core, UI and geo), `/debug`, `/storage`, and `/ui`
   unless `external-ui` is served.
 - `external-ui` is served as in mihomo: a `GET` for `/ui` is redirected to `/ui/`, and the files under the directory

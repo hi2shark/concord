@@ -14,8 +14,10 @@ use concord_proto::{ApiError, ErrorData};
 use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
 
-pub const USAGE: &str = "\
-Usage: concord run [-c <file>] [-d <directory>] [options]
+macro_rules! usage {
+    ($control:literal) => {
+        concat!(
+    "Usage: concord run [-c <file>] [-d <directory>] [options]
 
   -c, -f, --config <file>             The Clash profile to run [default: <directory>/config.yaml]
       --compose <file>                A recipe that makes the profile, set over one the profile
@@ -25,11 +27,23 @@ Usage: concord run [-c <file>] [-d <directory>] [options]
       --memory-watchdog               Enable the process memory watchdog (Available mode)
       --memory-limit <bytes>          Enable the watchdog with a process memory limit in bytes
       --memory-safety-margin <bytes>  Safety margin in bytes for the memory watchdog
-      --memory-report-only            Log memory pressure without closing connections
-  -h, --help                          Print this help
+      --memory-report-only            Log memory pressure without closing connections\n",
+            $control,
+    "  -h, --help                          Print this help
 
-The profile is copied to <directory>/config.yaml, which the core owns. SIGHUP re-reads it.
-";
+The profile is copied to <directory>/config.yaml, which the core owns. SIGHUP re-reads it.\n"
+        )
+    };
+}
+
+#[cfg(feature = "loopback-control")]
+pub const USAGE: &str = usage!(
+    "      --control-listen <ip:port>       Listen on a literal loopback address for the control API\n\
+      --control-token-file <path>      Read the control Bearer token from a file\n\
+CONCORD_CONTROL_TOKEN supplies the control token when --control-listen is set and no token file is given.\n\n"
+);
+#[cfg(not(feature = "loopback-control"))]
+pub const USAGE: &str = usage!("");
 
 const CONFIG_FILE: &str = "config.yaml";
 
@@ -48,6 +62,10 @@ pub struct Options {
     pub memory_limit: Option<u64>,
     pub memory_safety_margin: Option<u64>,
     pub memory_report_only: Option<bool>,
+    #[cfg(feature = "loopback-control")]
+    pub control_listen: Option<std::net::SocketAddr>,
+    #[cfg(feature = "loopback-control")]
+    pub control_token_file: Option<PathBuf>,
 }
 
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
@@ -58,6 +76,10 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
     let mut memory_limit = None;
     let mut memory_safety_margin = None;
     let mut memory_report_only = None;
+    #[cfg(feature = "loopback-control")]
+    let mut control_listen = None;
+    #[cfg(feature = "loopback-control")]
+    let mut control_token_file = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -92,8 +114,24 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
                         .map_err(|_| format!("{arg}: invalid byte count {value}"))?,
                 );
             }
+            #[cfg(feature = "loopback-control")]
+            "--control-listen" => {
+                let value = args.next().ok_or_else(|| format!("{arg} needs a value"))?;
+                control_listen = Some(
+                    super::loopback::parse_listen_addr(&value).map_err(|err| err.to_string())?,
+                );
+            }
+            #[cfg(feature = "loopback-control")]
+            "--control-token-file" => {
+                let value = args.next().ok_or_else(|| format!("{arg} needs a value"))?;
+                control_token_file = Some(PathBuf::from(value));
+            }
             _ => return Err(format!("unexpected argument {arg}")),
         }
+    }
+    #[cfg(feature = "loopback-control")]
+    if control_token_file.is_some() && control_listen.is_none() {
+        return Err("--control-token-file requires --control-listen".to_owned());
     }
     let home = match home {
         Some(home) => home,
@@ -107,6 +145,10 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
         memory_limit,
         memory_safety_margin,
         memory_report_only,
+        #[cfg(feature = "loopback-control")]
+        control_listen,
+        #[cfg(feature = "loopback-control")]
+        control_token_file,
     }))
 }
 
@@ -116,6 +158,34 @@ fn default_home() -> Option<PathBuf> {
 }
 
 pub async fn run(control: Arc<Control>, options: Options) -> ExitCode {
+    #[cfg(feature = "loopback-control")]
+    let loopback_task = match super::loopback::prepare(&options).await {
+        Ok(Some((listener, local, token))) => {
+            write_log(
+                LogLevel::Info,
+                &format!("loopback control API listening at: {local}"),
+            );
+            if token.is_none() {
+                write_log(
+                    LogLevel::Warning,
+                    "loopback control API has no token; any local process can control the core",
+                );
+            }
+            let stop = CancellationToken::new();
+            let task = tokio::spawn(super::loopback::serve(
+                Arc::clone(&control),
+                listener,
+                token,
+                stop.clone(),
+            ));
+            Some((stop, task))
+        }
+        Ok(None) => None,
+        Err(err) => {
+            write_log(LogLevel::Error, &format!("loopback control: {err}"));
+            return ExitCode::FAILURE;
+        }
+    };
     let controller_stop = CancellationToken::new();
     let controller = tokio::spawn(concord_controller::serve(
         Arc::clone(&control),
@@ -147,6 +217,11 @@ pub async fn run(control: Arc<Control>, options: Options) -> ExitCode {
     };
     controller_stop.cancel();
     let _ = controller.await;
+    #[cfg(feature = "loopback-control")]
+    if let Some((stop, task)) = loopback_task {
+        stop.cancel();
+        let _ = task.await;
+    }
     super::shut_down(&control).await;
     code
 }
@@ -411,6 +486,10 @@ mod tests {
             memory_limit: None,
             memory_safety_margin: None,
             memory_report_only: None,
+            #[cfg(feature = "loopback-control")]
+            control_listen: None,
+            #[cfg(feature = "loopback-control")]
+            control_token_file: None,
         });
         assert_eq!(parse_args(&["-c", "a.yaml", "-d", "home"]), Ok(expected));
         let expected = Command::Run(Options {
@@ -421,6 +500,10 @@ mod tests {
             memory_limit: Some(104_857_600),
             memory_safety_margin: Some(5_242_880),
             memory_report_only: Some(true),
+            #[cfg(feature = "loopback-control")]
+            control_listen: None,
+            #[cfg(feature = "loopback-control")]
+            control_token_file: None,
         });
         assert_eq!(
             parse_args(&[
@@ -489,6 +572,10 @@ mod tests {
             memory_limit: None,
             memory_safety_margin: None,
             memory_report_only: None,
+            #[cfg(feature = "loopback-control")]
+            control_listen: None,
+            #[cfg(feature = "loopback-control")]
+            control_token_file: None,
         };
         load(&control, &options, dir.path()).await.unwrap();
         let level = control
@@ -546,6 +633,10 @@ mod tests {
             memory_limit: None,
             memory_safety_margin: None,
             memory_report_only: None,
+            #[cfg(feature = "loopback-control")]
+            control_listen: None,
+            #[cfg(feature = "loopback-control")]
+            control_token_file: None,
         }
     }
 
@@ -691,6 +782,10 @@ mod tests {
             memory_limit: Some(256 << 20),
             memory_safety_margin: Some(16 << 20),
             memory_report_only: Some(true),
+            #[cfg(feature = "loopback-control")]
+            control_listen: None,
+            #[cfg(feature = "loopback-control")]
+            control_token_file: None,
         };
         control.set_cli_watchdog_options(concord_proto::types::Options {
             memory_watchdog: options.memory_watchdog,
@@ -769,6 +864,32 @@ mod tests {
         assert_eq!(parse_args(&["-c", "a.yaml", "-h"]), Ok(Command::Help));
         assert!(parse_args(&["-x"]).is_err());
         assert!(parse_args(&["-d", "home", "-c"]).is_err());
+    }
+
+    #[cfg(feature = "loopback-control")]
+    #[test]
+    fn control_flags_require_a_literal_loopback_listener() {
+        let Ok(Command::Run(options)) = parse_args(&[
+            "-d",
+            "home",
+            "--control-listen",
+            "127.0.0.1:0",
+            "--control-token-file",
+            "token",
+        ]) else {
+            panic!("control flags should parse");
+        };
+        assert_eq!(options.control_listen, Some("127.0.0.1:0".parse().unwrap()));
+        assert_eq!(options.control_token_file, Some(PathBuf::from("token")));
+        assert!(parse_args(&["-d", "home", "--control-token-file", "token"]).is_err());
+        for address in ["0.0.0.0:8080", "[::]:8080", "localhost:8080", ":8080"] {
+            assert!(
+                parse_args(&["-d", "home", "--control-listen", address]).is_err(),
+                "{address}"
+            );
+        }
+        assert!(parse_args(&["-d", "home", "--control-token"]).is_err());
+        assert!(USAGE.contains("CONCORD_CONTROL_TOKEN"));
     }
 }
 

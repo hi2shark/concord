@@ -983,6 +983,7 @@ dependencies = [
 name = "concord-desktop"
 version = "0.1.1"
 dependencies = [
+ "bytes",
  "concord-api",
  "concord-controller",
  "concord-engine",
@@ -992,12 +993,18 @@ dependencies = [
  "concord-rpc",
  "concord-test-support",
  "futures-util",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "libc",
  "log",
+ "serde",
  "serde_json",
  "tempfile",
  "tikv-jemallocator",
  "tokio",
+ "tokio-tungstenite",
  "tokio-util",
  "tracing",
  "tracing-subscriber",

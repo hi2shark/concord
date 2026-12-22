@@ -5,6 +5,8 @@
 //! `check`.
 
 mod check;
+#[cfg(feature = "loopback-control")]
+mod loopback;
 mod standalone;
 
 use std::io::BufRead;

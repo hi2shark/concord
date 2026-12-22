@@ -17,6 +17,15 @@ doc = false
 debug = ["concord-api/debug"]
 jemalloc = ["concord-platform/jemalloc", "dep:tikv-jemallocator"]
 logfmt = []
+loopback-control = [
+    "dep:bytes",
+    "dep:http",
+    "dep:http-body-util",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:serde",
+    "dep:tokio-tungstenite",
+]
 
 [dependencies]
 concord-api = { workspace = true }
@@ -28,6 +37,13 @@ concord-proto = { workspace = true }
 concord-rpc = { workspace = true }
 futures-util = { workspace = true }
 serde_json = { workspace = true }
+serde = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+http = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+hyper = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
+tokio-tungstenite = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["full"] }
 tokio-util = { workspace = true }
 tracing = { workspace = true, features = ["release_max_level_debug"] }
