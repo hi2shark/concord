@@ -4,7 +4,7 @@
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
-use rquickjs::{CatchResultExt, CaughtError, Context, Function, Runtime, Value};
+use rquickjs::{CatchResultExt, CaughtError, Context, Function, Promise, Runtime, Value};
 
 use crate::script::ScriptError;
 
@@ -93,17 +93,12 @@ fn run(
             })?;
             let result: Value<'_> = entry.call((parsed,)).catch(&ctx).map_err(explain)?;
             let result = match result.as_promise() {
-                Some(promise) => {
-                    promise
-                        .finish::<Value<'_>>()
-                        .catch(&ctx)
-                        .map_err(|error| match error {
-                            CaughtError::Error(rquickjs::Error::WouldBlock) => {
-                                format!("{ENTRY}() returned a Promise that did not settle")
-                            }
-                            other => explain(other),
-                        })?
-                }
+                Some(promise) => settle(promise).catch(&ctx).map_err(|error| match error {
+                    CaughtError::Error(rquickjs::Error::WouldBlock) => {
+                        format!("{ENTRY}() returned a Promise that did not settle")
+                    }
+                    other => explain(other),
+                })?,
                 None => result,
             };
             if result.is_undefined() || result.is_null() {
@@ -133,6 +128,30 @@ fn run(
         .map_err(ScriptError)
 }
 
+/// A job that throws fails the run only when `promise` never settles.
+fn settle<'js>(promise: &Promise<'js>) -> rquickjs::Result<Value<'js>> {
+    let ctx = promise.ctx();
+    let mut failed = None;
+    loop {
+        match promise.finish() {
+            Err(rquickjs::Error::Exception) => {
+                let thrown = ctx.catch();
+                if let Some(settled) = promise.result() {
+                    return settled;
+                }
+                failed.get_or_insert(thrown);
+            }
+            Err(rquickjs::Error::WouldBlock) => {
+                return Err(match failed {
+                    Some(thrown) => ctx.throw(thrown),
+                    None => rquickjs::Error::WouldBlock,
+                });
+            }
+            settled => return settled,
+        }
+    }
+}
+
 fn install_console(ctx: &rquickjs::Ctx<'_>, name: &str) -> rquickjs::Result<()> {
     let name = name.to_string();
     let lines = Cell::new(0usize);
@@ -140,7 +159,7 @@ fn install_console(ctx: &rquickjs::Ctx<'_>, name: &str) -> rquickjs::Result<()> 
         if lines.replace(lines.get() + 1) >= MAX_CONSOLE_LINES {
             return;
         }
-        let line = super::run::console_line(super::bytecode::string_bytes(&text));
+        let line = super::run::console_line(text.as_bytes());
         match level.as_str() {
             "debug" => tracing::debug!("[profile script] {name}: {line}"),
             "warn" => tracing::warn!("[profile script] {name}: {line}"),

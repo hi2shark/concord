@@ -274,6 +274,33 @@ fn says_memory_ran_out_when_the_result_cannot_be_read_back() {
 }
 
 #[test]
+fn says_memory_ran_out_inside_an_async_main() {
+    let error = evaluate_within(
+        "async function main() { await null; const kept = []; for (;;) kept.push(new Array(1000).fill(1)) }",
+        "{}",
+        with_memory(4 * MIB),
+    )
+    .unwrap_err();
+
+    assert!(
+        error.starts_with("script ran out of memory (limit 4 MiB)"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_microtask_that_throws_does_not_fail_a_main_that_settles() {
+    let script = "async function main(config) { \
+        queueMicrotask(() => { throw new Error('stray') }); \
+        await null; config.mode = 'global'; return config }";
+    assert_eq!(run(script, json!({})).unwrap(), json!({ "mode": "global" }));
+
+    let settles = "function main() { return new Promise((resolve) => { \
+        queueMicrotask(() => { resolve({ mode: 'rule' }); throw new Error('stray') }) }) }";
+    assert_eq!(run(settles, json!({})).unwrap(), json!({ "mode": "rule" }));
+}
+
+#[test]
 fn keeps_an_error_the_script_words_like_running_out_of_memory() {
     let error = run(
         "function main() { throw new Error('out of memory') }",
