@@ -32,7 +32,7 @@ fn encoded(target: &Target) -> Vec<u8> {
 }
 
 #[test]
-fn auth_root_and_role_keys_match_v3_6_2() {
+fn auth_root_and_role_keys_match_v3_7_1() {
     let key = b"0123456789abcdef0123456789abcdef";
     let salt = Sha256::digest(AUTH_ROOT_SALT_LABEL);
     assert_eq!(
@@ -55,7 +55,7 @@ fn auth_root_and_role_keys_match_v3_6_2() {
 }
 
 #[test]
-fn auth_frames_and_role_verification_match_v3_6_2() {
+fn auth_frames_and_role_verification_match_v3_7_1() {
     let credentials = Credentials::from_shared_key(b"0123456789abcdef0123456789abcdef").unwrap();
     let exporter = hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
     let vectors = [
@@ -363,7 +363,7 @@ fn reassembly_evicts_oldest_slot_at_capacity() {
 }
 
 #[test]
-fn morph_root_and_directional_keys_match_v3_6_2() {
+fn morph_root_and_directional_keys_match_v3_7_1() {
     let keys = MorphKeys::derive(b"test portal key").unwrap();
     assert_eq!(
         keys.tcp_c2s,
@@ -384,7 +384,7 @@ fn morph_root_and_directional_keys_match_v3_6_2() {
 }
 
 #[test]
-fn aes_tcp_and_udp_match_v3_6_2_vectors_at_offsets() {
+fn aes_tcp_and_udp_match_v3_7_1_vectors_at_offsets() {
     let keys = MorphKeys::derive(b"0123456789abcdef0123456789abcdef").unwrap();
     let nonce: [u8; 12] = std::array::from_fn(|index| index as u8);
     let plain: [u8; 37] = std::array::from_fn(|index| index as u8);
@@ -545,7 +545,7 @@ fn udp_prelude_fade_policy_preserves_distribution() {
 }
 
 #[test]
-fn tcp_prelude_fade_bounds_match_v3_6_2() {
+fn tcp_prelude_fade_bounds_match_v3_7_1() {
     for (boundaries, a, b) in [([0, 0], 8, 16), ([4, 16], 12, 32)] {
         let mut calls = 0;
         let prelude: [u8; 64] = PreludePolicy::Fade

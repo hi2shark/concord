@@ -16,8 +16,8 @@ use concord_common::serve::{
 };
 use concord_common::{
     Address, BoxStream, DialCx, DialEnv, FlowHandler, FlowMeta, HostResolver, Initiator, IpVersion,
-    LookupIps, NodeDialer, NullSink, PacketBuf, PacketSession, SockOpts, Special, Tasks, UdpFlow,
-    UdpPayload, UdpReply, recv_packet, send_packet,
+    LookupIps, NodeDialer, NullSink, PacketBuf, PacketSession, SockOpts, Special, Stream, Tasks,
+    UdpFlow, UdpPayload, UdpReply, recv_packet, send_packet,
 };
 use concord_config::listener::{
     ListenerKind, NowhereEgressServer, NowhereMorphCipher, NowhereMorphGrade, NowhereNet,
@@ -26,10 +26,11 @@ use concord_config::listener::{
 use concord_config::{Capabilities, parse_proxy};
 use concord_net::Sockets;
 use concord_platform::NativePlatform;
-use concord_tls::TrustStore;
+use concord_tls::{TlsConnector, TlsOptions, TrustStore};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -698,6 +699,49 @@ async fn self_loop_egress_tls_start_dials_once_and_keeps_standby() {
         .unwrap();
     assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 1);
     egress.stop().await;
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn tls_standby_eof_before_flow_request_retires_silently() {
+    let run = Running::new();
+    let portal = PortalRun::start(&run, false, Morph::Off, "socket").await;
+    let options = TlsOptions {
+        server_name: Some("localhost".to_string()),
+        alpn: vec!["nw3".to_string()],
+        skip_cert_verify: true,
+        ..TlsOptions::default()
+    };
+    let connector = TlsConnector::tls13_only(options, TrustStore::new(b"", Vec::new())).unwrap();
+    let raw = TcpStream::connect((Ipv4Addr::LOCALHOST, portal.port))
+        .await
+        .unwrap();
+    let (conn, exporter) = connector
+        .connect_with_exporter(Box::new(raw), "localhost")
+        .await
+        .unwrap();
+    let credentials =
+        crate::nowhere::protocol::Credentials::from_shared_key(KEY.as_bytes()).unwrap();
+    let auth = credentials
+        .auth_frame(
+            crate::nowhere::protocol::ConnectionRole::Vector,
+            crate::nowhere::protocol::AuthTransport::TlsTcp,
+            &exporter,
+        )
+        .unwrap();
+    let (mut read, mut write) = Box::new(conn).into_split();
+    write.write_all(&auth).await.unwrap();
+    write.flush().await.unwrap();
+    write.shutdown().await.unwrap();
+    let mut byte = [0];
+    assert_eq!(
+        tokio::time::timeout(WAIT, read.read(&mut byte))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    assert!(concord_common::sync::lock(&portal.handler.tcp).is_empty());
     run.stop().await;
 }
 

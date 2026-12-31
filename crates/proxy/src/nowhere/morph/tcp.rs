@@ -1,5 +1,6 @@
 use std::fmt;
 use std::io;
+use std::io::IoSlice;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -15,6 +16,8 @@ use super::{
 };
 use concord_common::{BoxRead, BoxWrite, Stream};
 
+const CORE_VECTORED_RECORDS: usize = 4;
+
 pub struct MorphTcpStream<S> {
     inner: S,
     morph: Option<TcpMorph>,
@@ -22,12 +25,9 @@ pub struct MorphTcpStream<S> {
 
 struct TcpMorph {
     read_cipher: TcpCipher,
-    write_cipher: TcpCipher,
+    write: WriteMorph,
     read_record: Option<RecordState>,
-    write_record: Option<RecordState>,
     read_offset: u64,
-    write_offset: u64,
-    write_buffer: Vec<u8>,
 }
 
 struct MorphReadHalf {
@@ -39,6 +39,10 @@ struct MorphReadHalf {
 
 struct MorphWriteHalf {
     inner: BoxWrite,
+    write: WriteMorph,
+}
+
+struct WriteMorph {
     cipher: TcpCipher,
     record: Option<RecordState>,
     offset: u64,
@@ -94,6 +98,19 @@ impl RecordState {
                 && self.payload_left <= 18432;
         }
         Ok(())
+    }
+
+    fn advance_written(&mut self, mut written: &[u8]) {
+        while !written.is_empty() {
+            let (span, _) = self.span(written.len());
+            let Some((part, rest)) = written.split_at_checked(span) else {
+                break;
+            };
+            if self.advance(part).is_err() {
+                break;
+            }
+            written = rest;
+        }
     }
 
     fn apply(
@@ -212,14 +229,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> MorphTcpStream<S> {
             (&keys.tcp_c2s, &keys.tcp_s2c)
         };
         let core = keys.grade == MorphGrade::Core;
+        let write = WriteMorph {
+            cipher: TcpCipher::new(keys.cipher, write_key, &nonce)?,
+            record: core.then(RecordState::default),
+            offset: 0,
+            buffer: Vec::new(),
+        };
         Ok(TcpMorph {
             read_cipher: TcpCipher::new(keys.cipher, read_key, &nonce)?,
-            write_cipher: TcpCipher::new(keys.cipher, write_key, &nonce)?,
+            write,
             read_record: core.then(RecordState::default),
-            write_record: core.then(RecordState::default),
             read_offset: 0,
-            write_offset: 0,
-            write_buffer: Vec::new(),
         })
     }
 }
@@ -236,14 +256,11 @@ impl<S: Stream> Stream for MorphTcpStream<S> {
         };
         let TcpMorph {
             read_cipher,
-            write_cipher,
+            write,
             read_record,
-            write_record,
             read_offset,
-            write_offset,
-            write_buffer,
         } = morph;
-        let (read, write) = Box::new(inner).into_split();
+        let (read, inner_write) = Box::new(inner).into_split();
         (
             Box::new(MorphReadHalf {
                 inner: read,
@@ -252,11 +269,8 @@ impl<S: Stream> Stream for MorphTcpStream<S> {
                 offset: read_offset,
             }),
             Box::new(MorphWriteHalf {
-                inner: write,
-                cipher: write_cipher,
-                record: write_record,
-                offset: write_offset,
-                buffer: write_buffer,
+                inner: inner_write,
+                write,
             }),
         )
     }
@@ -357,99 +371,210 @@ impl AsyncRead for MorphReadHalf {
     }
 }
 
+fn poll_write<W: AsyncWrite + Unpin>(
+    inner: &mut W,
+    cx: &mut Context<'_>,
+    input: &[u8],
+    state: &mut WriteMorph,
+) -> Poll<io::Result<usize>> {
+    if input.is_empty() {
+        return Poll::Ready(Ok(0));
+    }
+    let remaining = state.cipher.limit().saturating_sub(state.offset);
+    if remaining == 0 {
+        return Poll::Ready(Err(state.cipher.exhausted()));
+    }
+    let count = usize::try_from(remaining.min(input.len() as u64))
+        .map_err(|_| io::Error::other("Morph write size"))?;
+    if state.buffer.len() < count {
+        state.buffer.resize(count, 0);
+    }
+    let Some(output) = state.buffer.get_mut(..count) else {
+        return Poll::Ready(Err(io::Error::other("Morph write buffer")));
+    };
+    let Some(plain) = input.get(..count) else {
+        return Poll::Ready(Err(io::Error::other("Morph write input")));
+    };
+    let mut next_record = state.record;
+    if let Some(record) = &mut next_record {
+        output.copy_from_slice(plain);
+        record.apply(&mut state.cipher, state.offset, output, false)?;
+    } else {
+        state.cipher.try_apply_keystream_b2b(plain, output)?;
+    }
+    match Pin::new(inner).poll_write(cx, output) {
+        Poll::Ready(Ok(0)) => {
+            state.cipher.try_seek(state.offset)?;
+            Poll::Ready(Err(io::ErrorKind::WriteZero.into()))
+        }
+        Poll::Ready(Ok(n)) => {
+            if n > count {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Morph write exceeded input",
+                )));
+            }
+            if n == count {
+                state.record = next_record;
+            } else {
+                if let (Some(record), Some(written)) = (state.record.as_mut(), plain.get(..n)) {
+                    record.advance_written(written);
+                }
+                state.cipher.try_seek(state.offset + n as u64)?;
+            }
+            state.offset += n as u64;
+            Poll::Ready(Ok(n))
+        }
+        Poll::Ready(Err(error)) => {
+            state.cipher.try_seek(state.offset)?;
+            Poll::Ready(Err(error))
+        }
+        Poll::Pending => {
+            state.cipher.try_seek(state.offset)?;
+            Poll::Pending
+        }
+    }
+}
+
+fn is_write_vectored<W: AsyncWrite>(inner: &W, state: &WriteMorph) -> bool {
+    inner.is_write_vectored() && state.record.is_some()
+}
+
+fn poll_write_vectored<W: AsyncWrite + Unpin>(
+    inner: &mut W,
+    cx: &mut Context<'_>,
+    inputs: &[IoSlice<'_>],
+    state: &mut WriteMorph,
+) -> Poll<io::Result<usize>> {
+    let mut inputs = inputs.iter().filter(|input| !input.is_empty());
+    let Some(first) = inputs.next() else {
+        return Poll::Ready(Ok(0));
+    };
+    let Some(record) = state.record.as_ref() else {
+        return poll_write(inner, cx, first, state);
+    };
+    if record.header_len != 0 || record.payload_left != 0 || !inner.is_write_vectored() {
+        return poll_write(inner, cx, first, state);
+    }
+    let remaining = state.cipher.limit().saturating_sub(state.offset);
+    let mut records = [&[][..]; CORE_VECTORED_RECORDS];
+    let mut total = 0;
+    let mut count = 0;
+    for input in std::iter::once(first).chain(inputs).take(records.len()) {
+        if input.len() < 5 || input.len() as u64 > remaining.saturating_sub(total as u64) {
+            break;
+        }
+        let mut candidate = RecordState::default();
+        let Some(header) = input.get(..5) else {
+            break;
+        };
+        if candidate.advance(header).is_err()
+            || !candidate.skip_payload
+            || candidate.payload_left != input.len() - 5
+        {
+            break;
+        }
+        let Some(slot) = records.get_mut(count) else {
+            break;
+        };
+        *slot = input;
+        count += 1;
+        total += input.len();
+    }
+    if count < 2 {
+        return poll_write(inner, cx, first, state);
+    }
+    let Some(records) = records.get(..count) else {
+        return Poll::Ready(Err(io::Error::other("Morph write records")));
+    };
+    let mut headers = [[0u8; 5]; CORE_VECTORED_RECORDS];
+    let mut output = [IoSlice::new(&[]); CORE_VECTORED_RECORDS * 2];
+    let mut offset = state.offset;
+    for (index, (header, input)) in headers.iter_mut().zip(records).enumerate() {
+        state.cipher.try_seek(offset)?;
+        let Some(plain_header) = input.get(..5) else {
+            return Poll::Ready(Err(io::Error::other("Morph TLS record header")));
+        };
+        state.cipher.try_apply_keystream_b2b(plain_header, header)?;
+        let Some(payload) = input.get(5..) else {
+            return Poll::Ready(Err(io::Error::other("Morph TLS record payload")));
+        };
+        if let Some(header_slot) = output.get_mut(index * 2) {
+            *header_slot = IoSlice::new(header);
+        } else {
+            return Poll::Ready(Err(io::Error::other("Morph write vector")));
+        }
+        if let Some(payload_slot) = output.get_mut(index * 2 + 1) {
+            *payload_slot = IoSlice::new(payload);
+        } else {
+            return Poll::Ready(Err(io::Error::other("Morph write vector")));
+        }
+        offset += input.len() as u64;
+    }
+    let Some(vectors) = output.get(..count * 2) else {
+        return Poll::Ready(Err(io::Error::other("Morph write vectors")));
+    };
+    match Pin::new(inner).poll_write_vectored(cx, vectors) {
+        Poll::Ready(Ok(0)) => {
+            state.cipher.try_seek(state.offset)?;
+            Poll::Ready(Err(io::ErrorKind::WriteZero.into()))
+        }
+        Poll::Ready(Ok(n)) if n > total => Poll::Ready(Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Morph vectored write exceeded input",
+        ))),
+        Poll::Ready(Ok(n)) => {
+            if n != total {
+                let mut left = n;
+                if let Some(record) = state.record.as_mut() {
+                    for input in records {
+                        let take = left.min(input.len());
+                        if let Some(written) = input.get(..take) {
+                            record.advance_written(written);
+                        }
+                        left -= take;
+                        if left == 0 {
+                            break;
+                        }
+                    }
+                }
+                state.cipher.try_seek(state.offset + n as u64)?;
+            }
+            state.offset += n as u64;
+            Poll::Ready(Ok(n))
+        }
+        Poll::Ready(Err(error)) => {
+            state.cipher.try_seek(state.offset)?;
+            Poll::Ready(Err(error))
+        }
+        Poll::Pending => {
+            state.cipher.try_seek(state.offset)?;
+            Poll::Pending
+        }
+    }
+}
+
 impl AsyncWrite for MorphWriteHalf {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         input: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if input.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        let Self {
-            inner,
-            cipher,
-            record: current_record,
-            offset,
-            buffer,
-        } = self.as_mut().get_mut();
-        let remaining = cipher.limit().saturating_sub(*offset);
-        if remaining == 0 {
-            return Poll::Ready(Err(cipher.exhausted()));
-        }
-        let count = usize::try_from(remaining.min(input.len() as u64))
-            .map_err(|_| io::Error::other("Morph write size"))?;
-        if buffer.len() < count {
-            buffer.resize(count, 0);
-        }
-        let Some(output) = buffer.get_mut(..count) else {
-            return Poll::Ready(Err(io::Error::other("Morph write buffer")));
-        };
-        let Some(plain) = input.get(..count) else {
-            return Poll::Ready(Err(io::Error::other("Morph write input")));
-        };
-        let mut next_record = *current_record;
-        if let Some(record) = &mut next_record {
-            output.copy_from_slice(plain);
-            record.apply(cipher, *offset, output, false)?;
-        } else {
-            cipher.try_apply_keystream_b2b(plain, output)?;
-        }
-        let result = Pin::new(inner).poll_write(cx, output);
-        if let Some(mut record) = *current_record {
-            let outcome = match result {
-                Poll::Ready(Ok(0)) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
-                Poll::Ready(Ok(n)) => {
-                    if n == count {
-                        if let Some(next) = next_record {
-                            record = next;
-                        }
-                    } else if let Some(written) = plain.get(..n) {
-                        let mut rest = written;
-                        while !rest.is_empty() {
-                            let (span, _) = record.span(rest.len());
-                            if span == 0 {
-                                break;
-                            }
-                            if let Some((part, next)) = rest.split_at_checked(span) {
-                                if record.advance(part).is_err() {
-                                    break;
-                                }
-                                rest = next;
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                    *offset += n as u64;
-                    Poll::Ready(Ok(n))
-                }
-                other => other,
-            };
-            *current_record = Some(record);
-            return outcome;
-        }
-        match result {
-            Poll::Ready(Ok(0)) => {
-                cipher.try_seek(*offset)?;
-                Poll::Ready(Err(io::ErrorKind::WriteZero.into()))
-            }
-            Poll::Ready(Ok(n)) => {
-                *offset += n as u64;
-                if n != count {
-                    cipher.try_seek(*offset)?;
-                }
-                Poll::Ready(Ok(n))
-            }
-            Poll::Ready(Err(error)) => {
-                cipher.try_seek(*offset)?;
-                Poll::Ready(Err(error))
-            }
-            Poll::Pending => {
-                cipher.try_seek(*offset)?;
-                Poll::Pending
-            }
-        }
+        let this = self.get_mut();
+        poll_write(&mut this.inner, cx, input, &mut this.write)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        is_write_vectored(&self.inner, &self.write)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        inputs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        poll_write_vectored(&mut this.inner, cx, inputs, &mut this.write)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -470,95 +595,29 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for MorphTcpStream<S> {
         if input.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        if self.morph.is_none() {
-            return Pin::new(&mut self.inner).poll_write(cx, input);
-        }
         let this = self.as_mut().get_mut();
-        let Some(state) = this.morph.as_ref() else {
-            return Poll::Ready(Err(io::Error::other("Morph state")));
-        };
-        let remaining = state
-            .write_cipher
-            .limit()
-            .saturating_sub(state.write_offset);
-        if remaining == 0 {
-            return Poll::Ready(Err(state.write_cipher.exhausted()));
+        match this.morph.as_mut() {
+            Some(state) => poll_write(&mut this.inner, cx, input, &mut state.write),
+            None => Pin::new(&mut this.inner).poll_write(cx, input),
         }
-        let count = usize::try_from(remaining.min(input.len() as u64))
-            .map_err(|_| io::Error::other("Morph write size"))?;
-        let Some(state) = this.morph.as_mut() else {
-            return Poll::Ready(Err(io::Error::other("Morph state")));
-        };
-        if state.write_buffer.len() < count {
-            state.write_buffer.resize(count, 0);
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match &self.morph {
+            Some(state) => is_write_vectored(&self.inner, &state.write),
+            None => self.inner.is_write_vectored(),
         }
-        let Some(output) = state.write_buffer.get_mut(..count) else {
-            return Poll::Ready(Err(io::Error::other("Morph write buffer")));
-        };
-        let Some(plain) = input.get(..count) else {
-            return Poll::Ready(Err(io::Error::other("Morph write input")));
-        };
-        let mut next_record = state.write_record;
-        if let Some(record) = &mut next_record {
-            output.copy_from_slice(plain);
-            record.apply(&mut state.write_cipher, state.write_offset, output, false)?;
-        } else {
-            state.write_cipher.try_apply_keystream_b2b(plain, output)?;
-        }
-        let result = Pin::new(&mut this.inner).poll_write(cx, output);
-        if let Some(mut record) = state.write_record {
-            let outcome = match result {
-                Poll::Ready(Ok(0)) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
-                Poll::Ready(Ok(n)) => {
-                    if n == count {
-                        if let Some(next) = next_record {
-                            record = next;
-                        }
-                    } else if let Some(written) = plain.get(..n) {
-                        let mut rest = written;
-                        while !rest.is_empty() {
-                            let (span, _) = record.span(rest.len());
-                            if span == 0 {
-                                break;
-                            }
-                            if let Some((part, next)) = rest.split_at_checked(span) {
-                                if record.advance(part).is_err() {
-                                    break;
-                                }
-                                rest = next;
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                    state.write_offset += n as u64;
-                    Poll::Ready(Ok(n))
-                }
-                other => other,
-            };
-            state.write_record = Some(record);
-            return outcome;
-        }
-        match result {
-            Poll::Ready(Ok(0)) => {
-                state.write_cipher.try_seek(state.write_offset)?;
-                Poll::Ready(Err(io::ErrorKind::WriteZero.into()))
-            }
-            Poll::Ready(Ok(n)) => {
-                state.write_offset += n as u64;
-                if n != count {
-                    state.write_cipher.try_seek(state.write_offset)?;
-                }
-                Poll::Ready(Ok(n))
-            }
-            Poll::Ready(Err(error)) => {
-                state.write_cipher.try_seek(state.write_offset)?;
-                Poll::Ready(Err(error))
-            }
-            Poll::Pending => {
-                state.write_cipher.try_seek(state.write_offset)?;
-                Poll::Pending
-            }
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        inputs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.as_mut().get_mut();
+        match this.morph.as_mut() {
+            Some(state) => poll_write_vectored(&mut this.inner, cx, inputs, &mut state.write),
+            None => Pin::new(&mut this.inner).poll_write_vectored(cx, inputs),
         }
     }
 
@@ -570,3 +629,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for MorphTcpStream<S> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
+
+#[cfg(test)]
+#[path = "tcp_tests.rs"]
+mod tests;

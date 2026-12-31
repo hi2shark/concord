@@ -77,16 +77,22 @@ mihomo; a key that only uses one, such as `copy: *domain`, is still unknown.
 
 ## Deliberate Differences
 
-Nowhere `v3.6.2` NW3 is supported as a Vector outbound (`proxies: type: nowhere`), a Portal inbound
+Nowhere `v3.7.1` NW3 is supported as a Vector outbound (`proxies: type: nowhere`), a Portal inbound
 (`listeners: type: nowhere`, including `net: both` and `egress: true`) and an Egress inbound
 (`listeners: type: nowhere-egress`). It speaks only NW3: `nw2` links are skipped and `nw2` or other
 unsupported node options isolate that node with a warning; unsupported listener options skip that listener.
 Invalid NW3 keys, transport selections, certificate pairs and certificate pins reject the profile.
-The `nowhere://` share-link codec follows clash-meta-nw and the v3.6.2 encoder. Runtime limits use the
-v3.6.2 defaults and are not changed by `NOW_*` environment variables. Portal without `egress: true` exits
+The `nowhere://` share-link codec follows clash-meta-nw and the v3.7.1 encoder. Runtime limits use the
+v3.7.1 defaults and are not changed by `NOW_*` environment variables. Portal without `egress: true` exits
 directly; SOCKS5 upstream exits and rate limiting are outside this integration. A Portal certificate
 generated when `certificate` and `private-key` are omitted is kept across reloads, so pinned clients
 continue to connect.
+
+TLS Vector connections prepare authenticated, single-use standby connections automatically after real
+requests are flushed; sequential TCP and UDP flows claim that shared warm inventory. QUIC connection reuse
+is independent of the first flow's setup, so concurrent fresh flows can share the authenticated connection
+without waiting for the first flow's `READY` reply. Core Morph seals complete TCP records through vectored
+writes when the caller presents suitable complete records; other writes keep the scalar path.
 
 | Behaviour | mihomo | Concord |
 |---|---|---|

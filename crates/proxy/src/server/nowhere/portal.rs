@@ -18,10 +18,12 @@ use super::udp::serve_udp;
 use super::{DRAIN_TIMEOUT, ForwardCtx};
 use crate::nowhere::morph::{MorphKeys, MorphTcpStream, configure_morph_mtu};
 use crate::nowhere::protocol::{
-    AuthTransport, ConnectionRole, Credentials, DecodedFlowRequest, read_flow_request,
+    AuthTransport, ConnectionRole, Credentials, DecodedFlowRequest, FlowKind, read_flow_start,
+    read_target,
 };
 use crate::nowhere::{
-    CONN_WINDOW, INITIAL_CONN_WINDOW, QUIC_IDLE, QUIC_KEEP_ALIVE, SEND_WINDOW, STREAM_WINDOW,
+    CONN_WINDOW, INITIAL_CONN_WINDOW, INVALID_REQUEST_WRITE_TIMEOUT, QUIC_IDLE, QUIC_KEEP_ALIVE,
+    SEND_WINDOW, STREAM_WINDOW,
 };
 use crate::server::quic::{BoundSocket, QuicServer};
 use crate::server::{ServerEnv, ServerError, TlsSetup};
@@ -166,19 +168,25 @@ impl Portal {
 
     pub(super) async fn tls_flow(self: Arc<Self>, mut io: Io, peer: Peer, cx: Arc<InboundCx>) {
         let request = tokio::time::timeout(self.timeout, async {
-            match read_flow_request(&mut io.reader, self.ctx.udp_target).await {
-                Ok(request) => Ok(request),
-                _ => Err(()),
-            }
+            let Some(kind) = read_flow_start(&mut io.reader).await? else {
+                return Ok::<Option<DecodedFlowRequest>, std::io::Error>(None);
+            };
+            Ok(Some(match kind {
+                FlowKind::Tcp => DecodedFlowRequest::Tcp(read_target(&mut io.reader).await?),
+                FlowKind::Udp if self.ctx.udp_target => {
+                    DecodedFlowRequest::UdpTarget(read_target(&mut io.reader).await?)
+                }
+                FlowKind::Udp => DecodedFlowRequest::UdpSocket,
+            }))
         })
         .await;
-        let Ok(Ok(request)) = request else {
-            let _ = io
-                .writer
-                .write_all(&[crate::nowhere::protocol::SetupResult::InvalidRequest as u8])
-                .await;
-            let _ = io.writer.flush().await;
-            return;
+        let request = match request {
+            Ok(Ok(Some(request))) => request,
+            Ok(Ok(None)) => return,
+            _ => {
+                reject_flow_request(io).await;
+                return;
+            }
         };
         match request {
             DecodedFlowRequest::Tcp(target) => {
@@ -207,6 +215,17 @@ impl Portal {
             }
         }
     }
+}
+
+pub(super) async fn reject_flow_request(mut io: Io) {
+    let _ = tokio::time::timeout(INVALID_REQUEST_WRITE_TIMEOUT, async {
+        io.writer
+            .write_all(&[crate::nowhere::protocol::SetupResult::InvalidRequest as u8])
+            .await?;
+        io.writer.flush().await?;
+        io.writer.shutdown().await
+    })
+    .await;
 }
 
 impl StreamService for Portal {

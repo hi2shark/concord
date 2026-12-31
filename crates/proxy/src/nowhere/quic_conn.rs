@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use std::time::Instant;
@@ -196,6 +196,8 @@ pub(crate) struct Live {
     pub(crate) shared: SharedConn<Hub>,
     pub(crate) hub: Arc<Hub>,
     pub(crate) draining: CancellationToken,
+    tasks: concord_common::Tasks,
+    confirmed: Once,
 }
 
 impl Live {
@@ -210,6 +212,7 @@ impl Live {
             .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
         verify_nw3(&quic.conn)?;
         let hub = Arc::new(Hub::default());
+        let tasks = shared.link.tasks.clone();
         let shared = SharedConn::new(quic, Hub::clone(&hub));
         let reaper_hub = hub.clone();
         let reaper_conn = shared.quic.conn.clone();
@@ -228,7 +231,30 @@ impl Live {
             shared,
             hub,
             draining: CancellationToken::new(),
+            tasks,
+            confirmed: Once::new(),
         }))
+    }
+
+    pub(crate) fn confirm(&self) -> io::Result<()> {
+        let mut result: io::Result<()> = Ok(());
+        self.confirmed.call_once(|| {
+            let window: io::Result<quinn::VarInt> = CONN_WINDOW.try_into().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "nowhere receive window too large",
+                )
+            });
+            match window {
+                Ok(window) => {
+                    self.shared.quic.conn.set_receive_window(window);
+                    self.tasks
+                        .spawn(monitor_role_direction(self.shared.quic.conn.clone()));
+                }
+                Err(error) => result = Err(error),
+            }
+        });
+        result
     }
 
     pub(crate) fn alive(&self) -> bool {
@@ -253,6 +279,14 @@ impl Live {
     pub(crate) fn close(&self) {
         self.shared.close();
         self.hub.close_all();
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        if !self.confirmed.is_completed() {
+            self.close();
+        }
     }
 }
 
@@ -325,6 +359,7 @@ pub(crate) async fn open_flow(
     cx: &concord_common::DialCx<'_>,
     request: FlowRequest<'_>,
     first: bool,
+    publish_first: impl FnOnce(Arc<Live>),
 ) -> Result<QuicFlow, FlowOpenError> {
     let conn = live.shared.quic.conn.clone();
     let limit = super::setup_limit(shared.timeout, cx);
@@ -361,21 +396,13 @@ pub(crate) async fn open_flow(
             .map_err(protocol_io)?;
         start.truncate(offset + used);
         send.write_all(&start).await.map_err(protocol_io)?;
+        if first {
+            publish_first(live.clone());
+        }
         let result = read_setup_result(&mut recv).await.map_err(protocol_io)?;
+        live.confirm().map_err(protocol_io)?;
         if result != SetupResult::Ready {
             return Err(setup_error(result));
-        }
-        if first {
-            conn.set_receive_window(CONN_WINDOW.try_into().map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "nowhere receive window too large",
-                )
-            })?);
-            shared
-                .link
-                .tasks
-                .spawn(monitor_role_direction(conn.clone()));
         }
         let udp = udp.inspect(|route| {
             route.activate();
@@ -563,12 +590,46 @@ fn poll_closed(conn: &quinn::Connection, _cx: &mut Context<'_>) -> bool {
     reason = "the tests talk to a loopback endpoint directly"
 )]
 mod tests {
+    use std::sync::Weak;
+
+    use concord_config::proxy::{NowhereOpts, ProxyDef, ProxyKind};
     use concord_quic::QuicConn;
     use concord_tls::{TlsOptions, TrustStore};
     use quinn::crypto::rustls::QuicClientConfig;
 
     use super::*;
     use crate::testing::{Tracked, quic_server, settled};
+
+    fn shared_at(port: u16, tracked: &Tracked) -> Arc<Shared> {
+        let opts = NowhereOpts {
+            server: "127.0.0.1".to_string(),
+            port,
+            password: "0123456789abcdef0123456789abcdef".to_string(),
+            morph: false,
+            skip_cert_verify: true,
+            ..NowhereOpts::default()
+        };
+        let def = ProxyDef {
+            name: "nowhere".to_string(),
+            common: Default::default(),
+            kind: ProxyKind::Nowhere(Box::new(opts.clone())),
+            smux: None,
+            ignored: Vec::new(),
+        };
+        Arc::new(crate::nowhere::build_shared(&def, &opts, &tracked.ctx()).unwrap())
+    }
+
+    async fn read_request(recv: &mut quinn::RecvStream, first: bool) -> protocol::Target {
+        if first {
+            let mut auth = [0; protocol::AUTH_FRAME_LEN];
+            recv.read_exact(&mut auth).await.unwrap();
+            assert!(auth.iter().any(|byte| *byte != 0));
+        }
+        let mut kind = [0];
+        recv.read_exact(&mut kind).await.unwrap();
+        assert_eq!(kind.first(), Some(&(protocol::FlowKind::Tcp as u8)));
+        protocol::read_target(recv).await.unwrap()
+    }
 
     async fn pair() -> (QuicConn, quinn::Connection, Tracked) {
         let (server, port) = quic_server(b"nw3", |socket| socket);
@@ -608,12 +669,14 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let (quic, _server, _tracked) = pair().await;
+            let (quic, _server, tracked) = pair().await;
             let shared = SharedConn::new(quic, Hub::default());
             let live = Live {
                 hub: shared.hub.clone(),
                 shared,
                 draining: CancellationToken::new(),
+                tasks: tracked.tasks.clone(),
+                confirmed: Once::new(),
             };
             assert!(live.available());
             let raw = u64::from(protocol::MAX_FLOW_ID - DRAIN_HEADROOM) << 2;
@@ -625,6 +688,210 @@ mod tests {
             assert!(!live.available());
             assert!(live.reserve_flow_id(raw + 4).is_err());
         });
+    }
+
+    #[tokio::test]
+    async fn a_pending_first_setup_publishes_the_live_connection_for_immediate_reuse() {
+        let (server, port) = quic_server(b"nw3", |socket| socket);
+        let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
+        let target = protocol::Target::domain("example.com", 443).unwrap();
+        let peer_target = target.clone();
+        let peer = tokio::spawn(async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            let (mut first_send, mut first_recv) = conn.accept_bi().await.unwrap();
+            assert_eq!(read_request(&mut first_recv, true).await, peer_target);
+            let (mut second_send, mut second_recv) = conn.accept_bi().await.unwrap();
+            assert_eq!(read_request(&mut second_recv, false).await, peer_target);
+            second_send
+                .write_all(&[SetupResult::Ready as u8])
+                .await
+                .unwrap();
+            second_send.finish().unwrap();
+            first_send
+                .write_all(&[SetupResult::Ready as u8])
+                .await
+                .unwrap();
+            first_send.finish().unwrap();
+            finish_rx.await.unwrap();
+        });
+
+        let tracked = Tracked::new();
+        let shared = shared_at(port, &tracked);
+        let env = crate::testing::test_env();
+        let cx = concord_common::DialCx::new(&env, concord_common::Initiator::Other, None);
+        let live = Live::establish(&shared, &cx).await.unwrap();
+        let slot: Arc<Mutex<Option<Weak<Live>>>> = Arc::new(Mutex::new(None));
+        let published = Arc::new(tokio::sync::Notify::new());
+        let first_slot = slot.clone();
+        let first_published = published.clone();
+        let first_live = live.clone();
+        let first_shared = shared.clone();
+        let first_target = target.clone();
+        let first = tokio::spawn(async move {
+            let env = crate::testing::test_env();
+            let cx = concord_common::DialCx::new(&env, concord_common::Initiator::Other, None);
+            open_flow(
+                first_live,
+                &first_shared,
+                &cx,
+                FlowRequest::Tcp(&first_target),
+                true,
+                |published_live| {
+                    *lock(&first_slot) = Some(Arc::downgrade(&published_live));
+                    first_published.notify_one();
+                },
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), published.notified())
+            .await
+            .expect("the first connection was not published before setup");
+        let reused = lock(&slot)
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .expect("the published connection was not retained");
+        assert!(Arc::ptr_eq(&live, &reused));
+        assert!(!first.is_finished());
+        let second = tokio::time::timeout(
+            Duration::from_secs(2),
+            open_flow(
+                reused.clone(),
+                &shared,
+                &cx,
+                FlowRequest::Tcp(&target),
+                false,
+                |_| panic!("a reused flow must not republish the session"),
+            ),
+        )
+        .await
+        .expect("the second flow waited for the first setup")
+        .unwrap();
+        let first = settled(first).await.unwrap();
+        assert!(Arc::ptr_eq(&first.live, &reused));
+        assert!(Arc::ptr_eq(&second.live, &reused));
+        assert!(reused.confirmed.is_completed());
+
+        finish_tx.send(()).unwrap();
+
+        drop(first);
+        drop(second);
+        drop(reused);
+        drop(live);
+        settled(peer).await;
+        tracked.stop();
+        assert!(tracked.ended_within(Duration::from_secs(5)).await);
+    }
+
+    #[tokio::test]
+    async fn confirmation_is_idempotent_and_spawns_one_monitor() {
+        let (server, port) = quic_server(b"nw3", |socket| socket);
+        let tracked = Tracked::new();
+        let shared = shared_at(port, &tracked);
+        let env = crate::testing::test_env();
+        let cx = concord_common::DialCx::new(&env, concord_common::Initiator::Other, None);
+        let (live, server) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(Live::establish(&shared, &cx), async {
+                server.accept().await.unwrap().await.unwrap()
+            })
+        })
+        .await
+        .expect("the connection was not established");
+        let live = live.unwrap();
+        let running = tracked.running();
+        let (mut send, _recv) = tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut client_send, _client_recv) = live.shared.quic.conn.open_bi().await.unwrap();
+            client_send.write_all(b"x").await.unwrap();
+            client_send.finish().unwrap();
+            server.accept_bi().await.unwrap()
+        })
+        .await
+        .expect("the server did not accept the client-initiated stream");
+        live.confirm().unwrap();
+        live.confirm().unwrap();
+        assert_eq!(tracked.running(), running + 1);
+        tokio::time::timeout(Duration::from_secs(5), send.write_all(b"confirmed"))
+            .await
+            .unwrap()
+            .unwrap();
+
+        server.close(0u32.into(), b"finished");
+        live.close();
+        drop(live);
+        tracked.stop();
+        assert!(tracked.ended_within(Duration::from_secs(5)).await);
+    }
+
+    #[tokio::test]
+    async fn every_non_ready_setup_result_confirms_the_connection() {
+        for (result, kind) in [
+            (SetupResult::InvalidRequest, io::ErrorKind::InvalidInput),
+            (SetupResult::FlowLimit, io::ErrorKind::ConnectionRefused),
+            (SetupResult::DialFailed, io::ErrorKind::ConnectionRefused),
+            (SetupResult::InternalError, io::ErrorKind::Other),
+        ] {
+            let (server, port) = quic_server(b"nw3", |socket| socket);
+            let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
+            let target = protocol::Target::domain("example.com", 443).unwrap();
+            let peer_target = target.clone();
+            let peer = tokio::spawn(async move {
+                let conn = server.accept().await.unwrap().await.unwrap();
+                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                assert_eq!(read_request(&mut recv, true).await, peer_target);
+                send.write_all(&[result as u8]).await.unwrap();
+                send.finish().unwrap();
+                finish_rx.await.unwrap();
+            });
+            let tracked = Tracked::new();
+            let shared = shared_at(port, &tracked);
+            let env = crate::testing::test_env();
+            let cx = concord_common::DialCx::new(&env, concord_common::Initiator::Other, None);
+            let live = Live::establish(&shared, &cx).await.unwrap();
+            let error = match open_flow(
+                live.clone(),
+                &shared,
+                &cx,
+                FlowRequest::Tcp(&target),
+                true,
+                |_| {},
+            )
+            .await
+            {
+                Ok(_) => panic!("a non-ready setup result unexpectedly opened a flow"),
+                Err(FlowOpenError::Setup(error)) => error,
+                Err(FlowOpenError::OpenBi(error)) => panic!("open_bi failed: {error}"),
+            };
+            assert_eq!(error.kind(), kind);
+            assert!(live.confirmed.is_completed());
+            finish_tx.send(()).unwrap();
+            live.close();
+            drop(live);
+            settled(peer).await;
+            tracked.stop();
+            assert!(tracked.ended_within(Duration::from_secs(5)).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_an_unconfirmed_live_connection_closes_it() {
+        let (server, port) = quic_server(b"nw3", |socket| socket);
+        let tracked = Tracked::new();
+        let shared = shared_at(port, &tracked);
+        let env = crate::testing::test_env();
+        let cx = concord_common::DialCx::new(&env, concord_common::Initiator::Other, None);
+        let (live, _server) = tokio::join!(Live::establish(&shared, &cx), async {
+            server.accept().await.unwrap().await.unwrap()
+        });
+        let live = live.unwrap();
+        let conn = live.shared.quic.conn.clone();
+        assert!(!live.confirmed.is_completed());
+        drop(live);
+        let reason = tokio::time::timeout(Duration::from_secs(5), conn.closed())
+            .await
+            .unwrap();
+        assert!(conn.close_reason().is_some(), "{reason:?}");
+        tracked.stop();
+        assert!(tracked.ended_within(Duration::from_secs(5)).await);
     }
 
     #[tokio::test]

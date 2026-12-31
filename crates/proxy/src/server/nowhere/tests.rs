@@ -22,6 +22,7 @@ use crate::nowhere::protocol::{ConnectionRole, MAX_FLOW_ID};
 use sha2::{Digest, Sha256};
 
 use super::super::{Carried, Keep};
+use super::datagram_io::SocketReply;
 use super::io::Io;
 use super::portal::{Portal, configure_streams};
 use super::quic_hub::QuicHub;
@@ -46,6 +47,21 @@ fn portal(net: NowherePortalNet) -> NowhereServer {
         congestion_controller: String::new(),
         cwnd: 0,
     }
+}
+
+#[tokio::test]
+async fn tls_request_timeout_sends_invalid_request_and_shuts_down() {
+    let (near, mut peer) = tokio::io::duplex(64);
+    let (read, write) = tokio::io::split(near);
+    let io = Io::new(read, write);
+    super::portal::reject_flow_request(io).await;
+    let mut result = [0; 1];
+    peer.read_exact(&mut result).await.unwrap();
+    assert_eq!(
+        result[0],
+        crate::nowhere::protocol::SetupResult::InvalidRequest as u8
+    );
+    assert_eq!(peer.read(&mut result).await.unwrap(), 0);
 }
 
 fn env() -> (tempfile::TempDir, Arc<HomeDir>, Tasks, Keep, Carried) {
@@ -224,6 +240,19 @@ impl UdpReply for FixedReply {
         } else {
             std::task::Poll::Ready(Err(std::io::Error::other("write failed")))
         }
+    }
+}
+
+impl SocketReply for FixedReply {
+    fn poll_write_socket_back(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        _target: crate::nowhere::protocol::TargetRef<'_>,
+        _target_wire: &[u8],
+        payload: &[u8],
+        from: &Address,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.poll_write_back(cx, payload, from)
     }
 }
 

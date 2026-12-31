@@ -1,4 +1,5 @@
 pub(crate) mod datagram;
+pub(crate) mod ember;
 pub(crate) mod morph;
 pub(crate) mod protocol;
 mod quic_conn;
@@ -9,8 +10,16 @@ pub(crate) mod udp_session;
 #[path = "tests.rs"]
 mod tests;
 
+#[cfg(test)]
+#[path = "quic_tests.rs"]
+mod quic_tests;
+
+#[cfg(test)]
+#[path = "tls_tests.rs"]
+mod tls_tests;
+
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -22,16 +31,18 @@ use concord_config::proxy::{
 };
 use concord_quic::{DEFAULT_CWND, ObfsSpec, Transport};
 use concord_tls::{TlsConnector, TlsOptions};
+use thiserror::Error;
 use tokio::io::AsyncWriteExt;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use crate::ctx::{BuildCtx, BuildError};
 use crate::node::Egress;
 use crate::quic::{LinkTransport, QuicLink, quic_crypto};
 
-use self::datagram::UDP_PACKET_MAX;
 use self::protocol::{
-    AuthTransport, ConnectionRole, Credentials, FlowRequest, SetupResult, Target,
-    encode_flow_request_into, encode_target_into, read_setup_result,
+    AuthTransport, ConnectionRole, Credentials, FlowRequest, ProtocolError, SetupResult, Target,
+    TargetRef, encode_flow_request_into, read_setup_result,
 };
 use self::quic_conn::Live;
 use self::udp_session::QuicUdp;
@@ -47,12 +58,52 @@ pub(crate) const DATAGRAM_FRAME: u64 = 65_527;
 pub(crate) const DATAGRAM_BUFFER: usize = 4 * 1024 * 1024;
 pub(crate) const FLOW_SETUP_TIMEOUT: Duration = Duration::from_secs(20);
 pub(crate) const DRAIN_HEADROOM: u32 = 1024;
+#[cfg(feature = "server")]
+pub(crate) const INVALID_REQUEST_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const MTU_UPPER_BOUND: u16 = 1452;
 type SocketWrap = Arc<
     dyn Fn(Arc<dyn quinn::AsyncUdpSocket>) -> io::Result<Arc<dyn quinn::AsyncUdpSocket>>
         + Send
         + Sync,
 >;
+
+#[derive(Debug, Error)]
+enum TlsSetupError {
+    #[error(transparent)]
+    Transport(#[from] io::Error),
+    #[error("invalid nowhere flow request")]
+    Setup(SetupResult),
+    #[error(transparent)]
+    InvalidResult(io::Error),
+    #[error(transparent)]
+    Encode(io::Error),
+}
+
+impl From<TlsSetupError> for io::Error {
+    fn from(error: TlsSetupError) -> Self {
+        match error {
+            TlsSetupError::Transport(error)
+            | TlsSetupError::InvalidResult(error)
+            | TlsSetupError::Encode(error) => error,
+            TlsSetupError::Setup(result) => match result {
+                SetupResult::Ready => Self::other("nowhere portal returned an unexpected result"),
+                SetupResult::InvalidRequest => Self::new(
+                    io::ErrorKind::InvalidInput,
+                    "nowhere portal rejected the request",
+                ),
+                SetupResult::FlowLimit => Self::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "nowhere portal flow limit reached",
+                ),
+                SetupResult::DialFailed => Self::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "nowhere portal could not dial the target",
+                ),
+                SetupResult::InternalError => Self::other("nowhere portal internal error"),
+            },
+        }
+    }
+}
 
 pub(crate) struct Shared {
     pub(crate) opts: NowhereOpts,
@@ -63,62 +114,123 @@ pub(crate) struct Shared {
     pub(crate) morph: Option<morph::MorphKeys>,
     pub(crate) prelude: Arc<morph::ClientPrelude>,
     pub(crate) timeout: Duration,
+    pub(crate) tasks: concord_common::Tasks,
 }
 
 pub(crate) struct Nowhere {
     info: OutboundInfo,
     shared: Arc<Shared>,
-    quic: tokio::sync::Mutex<Option<Arc<Live>>>,
+    quic: tokio::sync::Mutex<Weak<Live>>,
+    ember: Option<ember::Ember<ember::TlsFlow>>,
+    stop: CancellationToken,
+}
+
+impl Drop for Nowhere {
+    fn drop(&mut self) {
+        self.stop.cancel();
+        if let Some(ember) = &self.ember {
+            ember.clear();
+        }
+        if let Ok(mut cached) = self.quic.try_lock()
+            && let Some(live) = cached.upgrade()
+        {
+            *cached = Weak::new();
+            live.close();
+        }
+    }
 }
 
 impl Nowhere {
-    async fn open_tls(&self, cx: &DialCx<'_>, request: FlowRequest<'_>) -> io::Result<TlsFlow> {
-        let result =
-            tokio::time::timeout_at(flow_deadline(cx), self.open_tls_inner(cx, request)).await;
-        result.map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
-    }
-
-    async fn open_tls_inner(
+    async fn open_tls(
         &self,
         cx: &DialCx<'_>,
         request: FlowRequest<'_>,
-    ) -> io::Result<TlsFlow> {
-        let server = Address::new(&self.shared.opts.server, self.shared.opts.port);
-        let limit = setup_limit(self.shared.timeout, cx);
-        let raw = tokio::time::timeout(limit, self.shared.egress.dial(cx, &server))
-            .await
-            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
-        let prelude = self.shared.prelude.clone();
-        let sni = if self.shared.opts.sni.is_empty() {
-            self.shared.opts.server.as_str()
-        } else {
-            self.shared.opts.sni.as_str()
+    ) -> io::Result<ember::TlsFlow> {
+        let deadline = flow_deadline(cx);
+        let mut claimed = None;
+        let result =
+            tokio::time::timeout_at(deadline, self.open_tls_inner(cx, request, &mut claimed))
+                .await
+                .unwrap_or_else(|_| {
+                    Err(TlsSetupError::Transport(io::Error::from(
+                        io::ErrorKind::TimedOut,
+                    )))
+                });
+        if let Some((ember, publication)) = claimed
+            && matches!(result, Err(TlsSetupError::Transport(_)))
+        {
+            ember.invalidate(publication);
+        }
+        result.map_err(Into::into)
+    }
+
+    async fn open_tls_inner<'a>(
+        &'a self,
+        cx: &DialCx<'_>,
+        request: FlowRequest<'_>,
+        claimed: &mut Option<(&'a ember::Ember<ember::TlsFlow>, u64)>,
+    ) -> Result<ember::TlsFlow, TlsSetupError> {
+        let Some(ember) = &self.ember else {
+            return Err(TlsSetupError::Transport(io::Error::other(
+                "nowhere TLS Ember is disabled",
+            )));
         };
-        let connector = &self.shared.connector;
-        let (stream, exporter) = tokio::time::timeout(limit, async {
-            let raw =
-                morph::MorphTcpStream::connect(raw, self.shared.morph.clone(), &prelude).await?;
-            connector.connect_with_exporter(Box::new(raw), sni).await
-        })
-        .await
-        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
-        let auth = self.shared.credentials.auth_frame(
-            ConnectionRole::Vector,
-            AuthTransport::TlsTcp,
-            &exporter,
-        )?;
-        let mut start = Vec::with_capacity(protocol::TARGET_MAX_ENCODED_LEN + 17);
-        start.extend_from_slice(&auth);
-        let offset = start.len();
-        start.resize(offset + protocol::TARGET_MAX_ENCODED_LEN + 1, 0);
-        let used = encode_flow_request_into(request, start.get_mut(offset..).unwrap_or_default())
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
-        start.truncate(offset + used);
-        let (mut read, mut write) = Box::new(stream).into_split();
-        write.write_all(&start).await?;
-        write.flush().await?;
-        check_ready(&mut read).await?;
-        Ok(TlsFlow { read, write })
+        let mut demand = Some(ember);
+        let setup = async {
+            if let Some((flow, publication)) = ember.claim().await {
+                *claimed = Some((ember, publication));
+                match self.start_tls_flow(cx, flow, request, demand.take()).await {
+                    Err(TlsSetupError::Setup(SetupResult::InvalidRequest)) => {
+                        *claimed = None;
+                    }
+                    result => return result,
+                }
+            }
+            let flow = self
+                .prepare_tls(cx, flow_deadline(cx))
+                .await
+                .map_err(TlsSetupError::Transport)?;
+            self.start_tls_flow(cx, flow, request, demand).await
+        };
+        setup.await
+    }
+
+    async fn prepare_tls(&self, cx: &DialCx<'_>, deadline: Instant) -> io::Result<ember::TlsFlow> {
+        prepare_tls_with(&self.shared, cx, deadline).await
+    }
+
+    async fn start_tls_flow(
+        &self,
+        cx: &DialCx<'_>,
+        mut flow: ember::TlsFlow,
+        request: FlowRequest<'_>,
+        mut demand: Option<&ember::Ember<ember::TlsFlow>>,
+    ) -> Result<ember::TlsFlow, TlsSetupError> {
+        let mut start = vec![0; protocol::TARGET_MAX_ENCODED_LEN + 1];
+        let used = encode_flow_request_into(
+            request,
+            start
+                .get_mut(..)
+                .ok_or_else(|| io::Error::other("nowhere request buffer missing"))?,
+        )
+        .map_err(|err| TlsSetupError::Encode(io::Error::new(io::ErrorKind::InvalidInput, err)))?;
+        start.truncate(used);
+        flow.write
+            .write_all(&start)
+            .await
+            .map_err(TlsSetupError::Transport)?;
+        flow.write.flush().await.map_err(TlsSetupError::Transport)?;
+        if let Some(ember) = demand.take() {
+            let shared = self.shared.clone();
+            let env = cx.env.clone();
+            ember.refill(move |deadline| {
+                let shared = shared.clone();
+                let env = env.clone();
+                async move { shared.prepare_ember_tls(env, deadline).await }
+            });
+        }
+        check_ready(&mut flow.read).await?;
+        Ok(flow)
     }
 
     async fn open_quic(
@@ -132,6 +244,58 @@ impl Nowhere {
     }
 }
 
+impl Shared {
+    async fn prepare_ember_tls(
+        &self,
+        env: concord_common::DialEnv,
+        deadline: Instant,
+    ) -> io::Result<ember::TlsFlow> {
+        let cx = DialCx::new(&env, concord_common::Initiator::Proxy, Some(deadline));
+        prepare_tls_with(self, &cx, deadline).await
+    }
+}
+
+async fn prepare_tls_with(
+    shared: &Shared,
+    cx: &DialCx<'_>,
+    deadline: Instant,
+) -> io::Result<ember::TlsFlow> {
+    tokio::time::timeout_at(deadline, prepare_tls_inner(shared, cx))
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+}
+
+async fn prepare_tls_inner(shared: &Shared, cx: &DialCx<'_>) -> io::Result<ember::TlsFlow> {
+    let server = Address::new(&shared.opts.server, shared.opts.port);
+    let limit = setup_limit(shared.timeout, cx);
+    let raw = tokio::time::timeout(limit, shared.egress.dial(cx, &server))
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+    let sni = if shared.opts.sni.is_empty() {
+        shared.opts.server.as_str()
+    } else {
+        shared.opts.sni.as_str()
+    };
+    let (stream, exporter) = tokio::time::timeout(limit, async {
+        let raw =
+            morph::MorphTcpStream::connect(raw, shared.morph.clone(), &shared.prelude).await?;
+        shared
+            .connector
+            .connect_with_exporter(Box::new(raw), sni)
+            .await
+    })
+    .await
+    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+    let auth =
+        shared
+            .credentials
+            .auth_frame(ConnectionRole::Vector, AuthTransport::TlsTcp, &exporter)?;
+    let (read, mut write) = Box::new(stream).into_split();
+    write.write_all(&auth).await?;
+    write.flush().await?;
+    Ok(ember::TlsFlow { read, write })
+}
+
 impl Nowhere {
     async fn open_quic_inner(
         &self,
@@ -140,29 +304,45 @@ impl Nowhere {
     ) -> io::Result<quic_conn::QuicFlow> {
         for retried in [false, true] {
             let mut current = self.quic.lock().await;
-            let Some(live) = current.as_ref().filter(|live| live.available()).cloned() else {
-                drop(current.take());
+            let Some(live) = current.upgrade().filter(|live| live.available()) else {
+                *current = Weak::new();
                 let live = match Live::establish(self.shared.as_ref(), cx).await {
                     Ok(live) => live,
                     Err(error) => return Err(error),
                 };
-                let flow =
-                    quic_conn::open_flow(live.clone(), self.shared.as_ref(), cx, request, true)
-                        .await?;
-                *current = Some(live);
+                let flow = quic_conn::open_flow(
+                    live.clone(),
+                    self.shared.as_ref(),
+                    cx,
+                    request,
+                    true,
+                    |live| {
+                        *current = Arc::downgrade(&live);
+                        drop(current);
+                    },
+                )
+                .await?;
                 return Ok(flow);
             };
             drop(current);
-            match quic_conn::open_flow(live.clone(), self.shared.as_ref(), cx, request, false).await
+            match quic_conn::open_flow(
+                live.clone(),
+                self.shared.as_ref(),
+                cx,
+                request,
+                false,
+                |_| {},
+            )
+            .await
             {
                 Ok(flow) => return Ok(flow),
                 Err(quic_conn::FlowOpenError::OpenBi(_)) if !retried && !live.alive() => {
                     let mut current = self.quic.lock().await;
                     if current
-                        .as_ref()
-                        .is_some_and(|installed| Arc::ptr_eq(installed, &live))
+                        .upgrade()
+                        .is_some_and(|installed| Arc::ptr_eq(&installed, &live))
                     {
-                        *current = None;
+                        *current = Weak::new();
                     }
                     drop(current);
                     live.close();
@@ -174,27 +354,19 @@ impl Nowhere {
     }
 }
 
-pub(crate) struct TlsFlow {
-    read: concord_common::BoxRead,
-    write: concord_common::BoxWrite,
-}
-
-async fn check_ready(reader: &mut concord_common::BoxRead) -> io::Result<()> {
-    match read_setup_result(reader).await? {
-        SetupResult::Ready => Ok(()),
-        SetupResult::InvalidRequest => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "nowhere portal rejected the request",
-        )),
-        SetupResult::FlowLimit => Err(io::Error::new(
-            io::ErrorKind::ConnectionRefused,
-            "nowhere portal flow limit reached",
-        )),
-        SetupResult::DialFailed => Err(io::Error::new(
-            io::ErrorKind::ConnectionRefused,
-            "nowhere portal could not dial the target",
-        )),
-        SetupResult::InternalError => Err(io::Error::other("nowhere portal internal error")),
+async fn check_ready(reader: &mut concord_common::BoxRead) -> Result<(), TlsSetupError> {
+    match read_setup_result(reader).await {
+        Ok(SetupResult::Ready) => Ok(()),
+        Ok(result) => Err(TlsSetupError::Setup(result)),
+        Err(error)
+            if error
+                .get_ref()
+                .and_then(|cause| cause.downcast_ref::<ProtocolError>())
+                .is_some_and(|error| *error == ProtocolError::InvalidResult) =>
+        {
+            Err(TlsSetupError::InvalidResult(error))
+        }
+        Err(error) => Err(TlsSetupError::Transport(error)),
     }
 }
 
@@ -208,47 +380,9 @@ pub(crate) fn setup_limit(timeout: Duration, cx: &DialCx<'_>) -> Duration {
 }
 
 fn target_of(address: &Address) -> io::Result<Target> {
-    match address {
-        Address::Socket(address) => {
-            Target::ip(*address).map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))
-        }
-        Address::Domain(host, port) => Target::domain(host.clone(), *port)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err)),
-    }
-}
-
-fn address_of(target: &Target) -> Address {
-    match target {
-        Target::Ip(address) => Address::Socket(*address),
-        Target::Domain { host, port } => Address::Domain(host.clone().into(), *port),
-    }
-}
-
-fn append_target(out: &mut Vec<u8>, target: &Target) -> io::Result<()> {
-    let offset = out.len();
-    out.resize(offset + protocol::TARGET_MAX_ENCODED_LEN, 0);
-    let used = encode_target_into(target, out.get_mut(offset..).unwrap_or_default())
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
-    out.truncate(offset + used);
-    Ok(())
-}
-
-fn append_socket_packet(out: &mut Vec<u8>, target: &Target, payload: &[u8]) -> io::Result<()> {
-    if payload.len() > UDP_PACKET_MAX {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "datagram too large",
-        ));
-    }
-    append_target(out, target)?;
-    if out.len().saturating_add(payload.len()) > UDP_PACKET_MAX {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "datagram too large",
-        ));
-    }
-    out.extend_from_slice(payload);
-    Ok(())
+    TargetRef::try_from(address)
+        .map(TargetRef::to_owned)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))
 }
 
 #[async_trait]
@@ -322,8 +456,14 @@ impl Outbound for Nowhere {
     }
 
     fn reset_sessions(&self) {
-        if let Some(live) = self.quic.try_lock().ok().and_then(|mut q| q.take()) {
+        if let Ok(mut cached) = self.quic.try_lock()
+            && let Some(live) = cached.upgrade()
+        {
+            *cached = Weak::new();
             live.close();
+        }
+        if let Some(ember) = &self.ember {
+            ember.clear();
         }
     }
 }
@@ -438,14 +578,27 @@ pub(crate) fn build(
     opts: &NowhereOpts,
     ctx: &BuildCtx,
 ) -> Result<Arc<dyn Outbound>, BuildError> {
-    let shared = Arc::new(build_shared(def, opts, ctx)?);
+    let stop = CancellationToken::new();
+    let mut child = ctx.clone();
+    child.tasks = ctx.tasks.child_scope(stop.clone()).0;
+    let shared = Arc::new(build_shared(def, opts, &child)?);
     let info = shared
         .egress
         .info(OutboundKind::Nowhere, &opts.server, opts.port, true);
+    let ember = (opts.net == NowhereNet::Tcp).then(|| {
+        ember::Ember::new(
+            stop.clone(),
+            FLOW_SETUP_TIMEOUT,
+            shared.timeout,
+            shared.tasks.clone(),
+        )
+    });
     Ok(Arc::new(Nowhere {
         info,
         shared,
-        quic: tokio::sync::Mutex::new(None),
+        quic: tokio::sync::Mutex::new(Weak::new()),
+        ember,
+        stop,
     }))
 }
 
@@ -496,6 +649,7 @@ fn build_shared(def: &ProxyDef, opts: &NowhereOpts, ctx: &BuildCtx) -> Result<Sh
         morph,
         prelude: Arc::new(morph::ClientPrelude::default()),
         timeout,
+        tasks: ctx.tasks.clone(),
     })
 }
 
@@ -510,189 +664,5 @@ fn morph_grade(opts: &NowhereOpts) -> morph::MorphGrade {
     match opts.grade {
         NowhereMorphGrade::Core => morph::MorphGrade::Core,
         NowhereMorphGrade::Full => morph::MorphGrade::Full,
-    }
-}
-
-#[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::disallowed_methods,
-    reason = "the tests talk to a loopback endpoint directly"
-)]
-mod quic_tests {
-    use std::time::Duration;
-
-    use concord_common::Initiator;
-    use concord_config::proxy::ProxyKind;
-
-    use super::protocol::{FlowKind, read_target};
-    use super::*;
-    use crate::testing::{Tracked, quic_server, settled};
-
-    fn nowhere_at(port: u16, tracked: &Tracked) -> Nowhere {
-        let opts = NowhereOpts {
-            server: "127.0.0.1".to_string(),
-            port,
-            password: "0123456789abcdef0123456789abcdef".to_string(),
-            morph: false,
-            skip_cert_verify: true,
-            ..NowhereOpts::default()
-        };
-        let def = ProxyDef {
-            name: "nowhere".to_string(),
-            common: Default::default(),
-            kind: ProxyKind::Nowhere(Box::new(opts.clone())),
-            smux: None,
-            ignored: Vec::new(),
-        };
-        let mut shared = build_shared(&def, &opts, &tracked.ctx()).unwrap();
-        shared.timeout = Duration::from_millis(250);
-        let shared = Arc::new(shared);
-        Nowhere {
-            info: shared
-                .egress
-                .info(OutboundKind::Nowhere, &opts.server, port, true),
-            shared,
-            quic: tokio::sync::Mutex::new(None),
-        }
-    }
-
-    #[tokio::test]
-    async fn a_blocked_reused_flow_setup_does_not_hold_the_cached_connection_lock() {
-        let (server, port) = quic_server(b"nw3", |socket| socket);
-        let (entered, release) = (
-            Arc::new(tokio::sync::Notify::new()),
-            Arc::new(tokio::sync::Notify::new()),
-        );
-        let peer_entered = entered.clone();
-        let peer_release = release.clone();
-        let peer = tokio::spawn(async move {
-            let conn = server.accept().await.unwrap().await.unwrap();
-            let mut held = None;
-            for index in 0..3 {
-                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
-                if index == 0 {
-                    let mut auth = [0; protocol::AUTH_FRAME_LEN];
-                    recv.read_exact(&mut auth).await.unwrap();
-                    assert!(auth.iter().any(|byte| *byte != 0));
-                }
-                let mut kind = [0];
-                recv.read_exact(&mut kind).await.unwrap();
-                assert_eq!(kind[0], FlowKind::Tcp as u8);
-                let target = read_target(&mut recv).await.unwrap();
-                assert_eq!(target, Target::domain("example.com", 443).unwrap());
-                if index == 1 {
-                    peer_entered.notify_one();
-                    let peer_release = peer_release.clone();
-                    held = Some(tokio::spawn(async move {
-                        peer_release.notified().await;
-                        tokio::time::sleep(Duration::from_millis(400)).await;
-                        send.write_all(&[SetupResult::Ready as u8]).await.unwrap();
-                        send.finish().unwrap();
-                    }));
-                    continue;
-                }
-                send.write_all(&[SetupResult::Ready as u8]).await.unwrap();
-                send.finish().unwrap();
-            }
-            if let Some(held) = held {
-                held.await.unwrap();
-            }
-        });
-
-        let tracked = Tracked::new();
-        let nowhere = nowhere_at(port, &tracked);
-        let env = crate::testing::test_env();
-        let cx = DialCx::new(&env, Initiator::Other, None);
-        let target = target_of(&Address::new("example.com", 443)).unwrap();
-
-        let prime = nowhere
-            .open_quic(&cx, FlowRequest::Tcp(&target))
-            .await
-            .unwrap();
-        let (blocked, concurrent) = {
-            let blocked_setup = nowhere.open_quic(&cx, FlowRequest::Tcp(&target));
-            tokio::pin!(blocked_setup);
-            tokio::time::timeout(Duration::from_secs(5), async {
-                tokio::select! {
-                    _ = &mut blocked_setup => {
-                        panic!("the blocked flow completed before its setup was released")
-                    }
-                    _ = entered.notified() => {}
-                }
-            })
-            .await
-            .unwrap();
-            let concurrent = tokio::time::timeout(
-                Duration::from_secs(2),
-                nowhere.open_quic(&cx, FlowRequest::Tcp(&target)),
-            )
-            .await
-            .expect("the concurrent flow waited for the cached connection mutex");
-            release.notify_one();
-            let blocked = blocked_setup.as_mut().await;
-            (blocked, concurrent)
-        };
-        let concurrent = concurrent.unwrap();
-        let blocked = blocked.unwrap();
-        assert!(Arc::ptr_eq(&prime.live, &blocked.live));
-        assert!(Arc::ptr_eq(&prime.live, &concurrent.live));
-        drop(prime);
-        drop(blocked);
-        drop(concurrent);
-        settled(peer).await;
-        drop(nowhere);
-        tracked.stop();
-        assert!(tracked.ended_within(Duration::from_secs(5)).await);
-    }
-
-    #[tokio::test]
-    async fn a_setup_failure_after_the_request_does_not_retry() {
-        let (server, port) = quic_server(b"nw3", |socket| socket);
-        let peer = tokio::spawn(async move {
-            let conn = server.accept().await.unwrap().await.unwrap();
-            for first in [true, false] {
-                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
-                if first {
-                    let mut auth = [0; protocol::AUTH_FRAME_LEN];
-                    recv.read_exact(&mut auth).await.unwrap();
-                }
-                let mut kind = [0];
-                recv.read_exact(&mut kind).await.unwrap();
-                assert_eq!(kind[0], FlowKind::Tcp as u8);
-                assert_eq!(
-                    read_target(&mut recv).await.unwrap(),
-                    Target::domain("example.com", 443).unwrap()
-                );
-                if first {
-                    send.write_all(&[SetupResult::Ready as u8]).await.unwrap();
-                    send.finish().unwrap();
-                }
-            }
-            conn.close(0u32.into(), b"stale");
-            tokio::time::timeout(Duration::from_millis(500), server.accept())
-                .await
-                .expect_err("the client retried after sending the flow request");
-        });
-
-        let tracked = Tracked::new();
-        let nowhere = nowhere_at(port, &tracked);
-        let env = crate::testing::test_env();
-        let cx = DialCx::new(&env, Initiator::Other, None);
-        let target = target_of(&Address::new("example.com", 443)).unwrap();
-        let prime = nowhere
-            .open_quic(&cx, FlowRequest::Tcp(&target))
-            .await
-            .unwrap();
-        let error = match nowhere.open_quic(&cx, FlowRequest::Tcp(&target)).await {
-            Ok(_) => panic!("the flow unexpectedly succeeded after the peer closed setup"),
-            Err(error) => error,
-        };
-        assert_ne!(error.kind(), io::ErrorKind::TimedOut);
-        drop(prime);
-        settled(peer).await;
-        drop(nowhere);
-        tracked.stop();
-        assert!(tracked.ended_within(Duration::from_secs(5)).await);
     }
 }

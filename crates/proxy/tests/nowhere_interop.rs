@@ -3,9 +3,9 @@
     reason = "the harness talks to loopback peers and sockets directly"
 )]
 
-//! Nowhere v3.6.2 interoperability. Run with
+//! Nowhere v3.7.1 interoperability. Run with
 //! `CONCORD_NOWHERE=<nowhere binary> cargo test -p concord-proxy --test nowhere_interop --features server -- --ignored`.
-//! Upstream v3.6.2 exposes UDP socket mode only; target mode belongs to the Concord self-loop tests.
+//! Upstream v3.7.1 exposes UDP socket mode only; target mode belongs to the Concord self-loop tests.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -311,6 +311,75 @@ async fn concord_vector_to_upstream_portal_supported_matrix() {
             }
         }
     }
+    tracker.close();
+    stop.cancel();
+    tracker.wait().await;
+}
+
+#[tokio::test]
+#[ignore = "needs CONCORD_NOWHERE"]
+async fn concord_vector_reuses_upstream_portal_tls_ember_for_sequential_tcp_udp() {
+    let binary = peer("CONCORD_NOWHERE");
+    let tracker = TaskTracker::new();
+    let stop = CancellationToken::new();
+    let tasks = Tasks::current(tracker.clone(), stop.clone());
+    let env = env();
+    let tcp_target = tcp_echo().await;
+    let udp_target = udp_echo().await;
+    let portal = Portal::start(&binary, Morph::AesCore);
+    portal.ready().await;
+    let outbound = outbound(
+        &tasks,
+        portal.tls,
+        &portal.pin,
+        "tcp",
+        Morph::AesCore,
+        "socket",
+    );
+    for _ in 0..3 {
+        tcp_case(outbound.as_ref(), &env, tcp_target).await;
+        udp_case(outbound.as_ref(), &env, udp_target, Some(udp_target)).await;
+    }
+    println!("passed sequential TLS TCP+UDP through v3.7.1 Ember standbys");
+    tracker.close();
+    stop.cancel();
+    tracker.wait().await;
+}
+
+#[tokio::test]
+#[ignore = "needs CONCORD_NOWHERE"]
+async fn concord_vector_opens_concurrent_fresh_quic_flows_to_upstream_portal() {
+    let binary = peer("CONCORD_NOWHERE");
+    let tracker = TaskTracker::new();
+    let stop = CancellationToken::new();
+    let tasks = Tasks::current(tracker.clone(), stop.clone());
+    let env = env();
+    let target = tcp_echo().await;
+    let portal = Portal::start(&binary, Morph::ChachaFull);
+    portal.ready().await;
+    let outbound = outbound(
+        &tasks,
+        portal.quic,
+        &portal.pin,
+        "udp",
+        Morph::ChachaFull,
+        "socket",
+    );
+    let mut flows = Vec::new();
+    for _ in 0..16 {
+        let outbound = outbound.clone();
+        let env = env.clone();
+        flows.push(tokio::spawn(async move {
+            tcp_case(outbound.as_ref(), &env, target).await;
+        }));
+    }
+    for flow in flows {
+        tokio::time::timeout(PATIENCE, flow)
+            .await
+            .expect("concurrent QUIC flow timed out")
+            .unwrap();
+    }
+    println!("passed 16 concurrent fresh QUIC flows through one shared outbound");
     tracker.close();
     stop.cancel();
     tracker.wait().await;

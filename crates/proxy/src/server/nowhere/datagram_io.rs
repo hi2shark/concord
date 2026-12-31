@@ -8,7 +8,22 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::quic_hub::{BudgetedDatagram, QuicHub};
 use crate::dgram::StreamOutbox;
-use crate::nowhere::protocol::encode_udp_packet_header;
+use crate::nowhere::datagram::UDP_HEADER_LEN;
+use crate::nowhere::protocol::{
+    ProtocolError, TARGET_MAX_ENCODED_LEN, TargetRef, encode_target_ref_into,
+    encode_udp_packet_header,
+};
+
+pub(super) trait SocketReply: UdpReply {
+    fn poll_write_socket_back(
+        &self,
+        cx: &mut Context<'_>,
+        _target: TargetRef<'_>,
+        target_wire: &[u8],
+        payload: &[u8],
+        from: &concord_common::Address,
+    ) -> Poll<io::Result<()>>;
+}
 
 pub(super) struct TlsInput {
     reader: BoxRead,
@@ -58,6 +73,30 @@ impl TlsOutput {
             outbox: StreamOutbox::new(writer, (), tasks),
         }
     }
+
+    fn poll_write_frame(
+        &self,
+        cx: &mut Context<'_>,
+        target: Option<&[u8]>,
+        payload: &[u8],
+    ) -> Poll<io::Result<()>> {
+        let Ok(header) =
+            encode_udp_packet_header(target.map_or(0, |target| target.len()) + payload.len())
+        else {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "datagram too long",
+            )));
+        };
+        self.outbox.poll_enqueue(cx, None, |(), frames| {
+            frames.extend_from_slice(&header);
+            if let Some(target) = target {
+                frames.extend_from_slice(target);
+            }
+            frames.extend_from_slice(payload);
+            Ok(())
+        })
+    }
 }
 
 impl UdpReply for TlsOutput {
@@ -67,17 +106,20 @@ impl UdpReply for TlsOutput {
         payload: &[u8],
         _from: &concord_common::Address,
     ) -> Poll<io::Result<()>> {
-        let Ok(header) = encode_udp_packet_header(payload.len()) else {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "datagram too long",
-            )));
-        };
-        self.outbox.poll_enqueue(cx, None, |(), frames| {
-            frames.extend_from_slice(&header);
-            frames.extend_from_slice(payload);
-            Ok(())
-        })
+        self.poll_write_frame(cx, None, payload)
+    }
+}
+
+impl SocketReply for TlsOutput {
+    fn poll_write_socket_back(
+        &self,
+        cx: &mut Context<'_>,
+        _target: TargetRef<'_>,
+        target: &[u8],
+        payload: &[u8],
+        _from: &concord_common::Address,
+    ) -> Poll<io::Result<()>> {
+        self.poll_write_frame(cx, Some(target), payload)
     }
 }
 
@@ -97,6 +139,19 @@ impl QuicOutput {
     }
 
     pub(super) fn send(&self, payload: &[u8]) -> io::Result<()> {
+        self.send_parts(None, payload)
+    }
+
+    fn send_socket(&self, target: TargetRef<'_>, payload: &[u8]) -> io::Result<()> {
+        self.send_parts(Some(target), payload)
+    }
+
+    fn send_parts(&self, target: Option<TargetRef<'_>>, payload: &[u8]) -> io::Result<()> {
+        let target_len = target
+            .map(|target| target.encoded_len())
+            .transpose()?
+            .unwrap_or(0);
+        let body_len = target_len + payload.len();
         for attempt in 0..2 {
             let Some(limit) = self.hub.connection.max_datagram_size() else {
                 return Err(io::Error::new(
@@ -104,12 +159,23 @@ impl QuicOutput {
                     "QUIC datagrams unsupported",
                 ));
             };
-            let frames = self.frames(payload, limit)?;
             let mut too_large = false;
-            for frame in frames {
-                if self.send_frame(frame)? {
+            if body_len.saturating_add(UDP_HEADER_LEN) <= limit {
+                if self.send_frame(self.unfragmented_frame(target, payload, body_len)?)? {
                     too_large = true;
-                    break;
+                }
+            } else {
+                let body = self.frame_body(target, payload, body_len)?;
+                let packet_id = self.packet_id.fetch_add(1, Ordering::Relaxed);
+                let fragments = crate::nowhere::datagram::encode_udp_fragments(
+                    self.id, packet_id, &body, limit,
+                )
+                .map_err(io::Error::other)?;
+                for fragment in fragments {
+                    if self.send_frame(fragment?)? {
+                        too_large = true;
+                        break;
+                    }
                 }
             }
             if !too_large {
@@ -122,22 +188,39 @@ impl QuicOutput {
         Ok(())
     }
 
-    fn frames(&self, payload: &[u8], limit: usize) -> io::Result<Vec<Vec<u8>>> {
+    fn unfragmented_frame(
+        &self,
+        target: Option<TargetRef<'_>>,
+        payload: &[u8],
+        body_len: usize,
+    ) -> io::Result<Vec<u8>> {
         let header =
             crate::nowhere::datagram::encode_udp_data_header(self.id).map_err(io::Error::other)?;
-        if payload.len().saturating_add(header.len()) <= limit {
-            let mut frame = Vec::with_capacity(header.len() + payload.len());
-            frame.extend_from_slice(&header);
-            frame.extend_from_slice(payload);
-            return Ok(vec![frame]);
+        let mut frame = Vec::with_capacity(header.len() + body_len);
+        frame.extend_from_slice(&header);
+        if let Some(target) = target {
+            let mut encoded = [0; TARGET_MAX_ENCODED_LEN];
+            let len = encode_target_ref_into(target, &mut encoded)?;
+            frame.extend_from_slice(encoded.get(..len).ok_or(ProtocolError::InvalidTarget)?);
         }
-        let packet_id = self.packet_id.fetch_add(1, Ordering::Relaxed);
-        let fragments =
-            crate::nowhere::datagram::encode_udp_fragments(self.id, packet_id, payload, limit)
-                .map_err(io::Error::other)?;
-        fragments
-            .map(|fragment| fragment.map_err(io::Error::other))
-            .collect()
+        frame.extend_from_slice(payload);
+        Ok(frame)
+    }
+
+    fn frame_body(
+        &self,
+        target: Option<TargetRef<'_>>,
+        payload: &[u8],
+        body_len: usize,
+    ) -> io::Result<Vec<u8>> {
+        let mut body = Vec::with_capacity(body_len);
+        if let Some(target) = target {
+            let mut encoded = [0; TARGET_MAX_ENCODED_LEN];
+            let len = encode_target_ref_into(target, &mut encoded)?;
+            body.extend_from_slice(encoded.get(..len).ok_or(ProtocolError::InvalidTarget)?);
+        }
+        body.extend_from_slice(payload);
+        Ok(body)
     }
 
     fn send_frame(&self, frame: Vec<u8>) -> io::Result<bool> {
@@ -157,6 +240,19 @@ impl UdpReply for QuicOutput {
         _from: &concord_common::Address,
     ) -> Poll<io::Result<()>> {
         Poll::Ready(self.send(payload))
+    }
+}
+
+impl SocketReply for QuicOutput {
+    fn poll_write_socket_back(
+        &self,
+        _cx: &mut Context<'_>,
+        target: TargetRef<'_>,
+        _target_wire: &[u8],
+        payload: &[u8],
+        _from: &concord_common::Address,
+    ) -> Poll<io::Result<()>> {
+        Poll::Ready(self.send_socket(target, payload))
     }
 }
 

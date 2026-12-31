@@ -5,21 +5,15 @@ use concord_common::{Address, InboundInfo, UdpFlow, UdpPayload, UdpReply};
 use tokio::io::AsyncWriteExt;
 
 use super::ForwardCtx;
-use super::datagram_io::{QuicOutput, TlsInput, TlsOutput, recv_quic, send_tls};
+use super::datagram_io::{QuicOutput, SocketReply, TlsInput, TlsOutput, recv_quic, send_tls};
 use super::egress_stream::{EgressStream, UdpRouteGuard, open};
 use super::io::Io;
 use super::quic_hub::{BudgetedDatagram, UdpRoute};
 use crate::nowhere::protocol::{
-    DecodedFlowRequest, FlowRequest, SetupResult, Target, decode_target, encode_target_into,
+    DecodedFlowRequest, FlowRequest, SetupResult, TARGET_MAX_ENCODED_LEN, TargetRef,
+    address_of_ref, decode_target_ref, encode_target_ref_into,
 };
 use crate::nowhere::udp_session::{QuicUdpControl, monitor_quic_udp};
-
-fn address(target: &Target) -> Address {
-    match target {
-        Target::Ip(address) => Address::Socket(*address),
-        Target::Domain { host, port } => Address::new(host.as_str(), *port),
-    }
-}
 
 impl DecodedFlowRequest {
     fn request(&self) -> FlowRequest<'_> {
@@ -124,7 +118,7 @@ impl FlowIo {
 }
 
 pub(super) struct DirectReply {
-    pub(super) inner: Arc<dyn UdpReply>,
+    pub(super) inner: Arc<dyn SocketReply>,
     pub(super) socket: bool,
     pub(super) deadline: Deadline,
 }
@@ -160,26 +154,28 @@ impl UdpReply for DirectReply {
             }
             return result;
         }
-        let target = match from {
-            Address::Socket(address) => match Target::ip(*address) {
-                Ok(target) => target,
-                Err(error) => return std::task::Poll::Ready(Err(error.into())),
-            },
-            Address::Domain(host, port) => match Target::domain(host.as_str(), *port) {
-                Ok(target) => target,
-                Err(error) => return std::task::Poll::Ready(Err(error.into())),
-            },
-        };
-        let mut frame = vec![0u8; crate::nowhere::protocol::TARGET_MAX_ENCODED_LEN + payload.len()];
-        let Ok(size) = encode_target_into(&target, &mut frame) else {
+        let Ok(target) = TargetRef::try_from(from) else {
             return std::task::Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "target too long",
             )));
         };
-        frame.truncate(size);
-        frame.extend_from_slice(payload);
-        let result = self.inner.poll_write_back(cx, &frame, from);
+        let mut encoded = [0; TARGET_MAX_ENCODED_LEN];
+        let Ok(size) = encode_target_ref_into(target, &mut encoded) else {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "target too long",
+            )));
+        };
+        let Some(encoded) = encoded.get(..size) else {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid target",
+            )));
+        };
+        let result = self
+            .inner
+            .poll_write_socket_back(cx, target, encoded, payload, from);
         if matches!(result, std::task::Poll::Ready(Ok(()))) {
             self.deadline.touch();
         }
@@ -197,7 +193,7 @@ impl Output {
             .await
     }
 
-    fn reply(&self) -> Arc<dyn UdpReply> {
+    fn reply(&self) -> Arc<dyn SocketReply> {
         match self {
             Self::Tls(output) => output.clone(),
             Self::Quic(output) => output.clone(),
@@ -208,10 +204,10 @@ impl Output {
 fn target<'a>(packet: &'a [u8], request: &DecodedFlowRequest) -> Option<(Address, &'a [u8])> {
     match request {
         DecodedFlowRequest::UdpSocket => {
-            let (target, used) = decode_target(packet).ok()?;
-            Some((address(&target), packet.get(used..)?))
+            let (target, used) = decode_target_ref(packet).ok()?;
+            Some((address_of_ref(target), packet.get(used..)?))
         }
-        DecodedFlowRequest::UdpTarget(target) => Some((address(target), packet)),
+        DecodedFlowRequest::UdpTarget(target) => Some((address_of_ref(target.into()), packet)),
         DecodedFlowRequest::Tcp(_) => None,
     }
 }

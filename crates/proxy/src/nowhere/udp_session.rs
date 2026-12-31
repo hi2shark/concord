@@ -15,9 +15,11 @@ use tokio_util::sync::CancellationToken;
 use super::datagram::{
     UDP_HEADER_LEN, UDP_PACKET_MAX, encode_udp_close, encode_udp_data_header, encode_udp_fragments,
 };
-use super::protocol::decode_target;
+use super::protocol::{
+    ProtocolError, TargetRef, address_of_ref, decode_target_ref, encode_target_ref_into,
+};
 use super::quic_conn::{BudgetedDatagram, Live, UdpRoute};
-use super::{TlsFlow, address_of, append_socket_packet, target_of};
+use crate::nowhere::ember::TlsFlow;
 use concord_config::proxy::NowhereUdpMode;
 
 use crate::dgram::StreamOutbox;
@@ -44,7 +46,7 @@ impl UotRead {
     }
 
     fn poll_packet(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<Vec<u8>>>> {
-        while self.header_read < UOT_HEADER {
+        while self.header_read < self.header.len() {
             let mut read =
                 ReadBuf::new(self.header.get_mut(self.header_read..).unwrap_or_default());
             ready!(Pin::new(&mut self.reader).poll_read(cx, &mut read))?;
@@ -80,6 +82,23 @@ impl UotRead {
         self.header_read = 0;
         self.payload_read = 0;
         Poll::Ready(Ok(Some(packet)))
+    }
+}
+
+fn append_target(out: &mut Vec<u8>, target: TargetRef<'_>) -> io::Result<usize> {
+    let offset = out.len();
+    let len = target.encoded_len()?;
+    out.resize(offset + len, 0);
+    let result = encode_target_ref_into(
+        target,
+        out.get_mut(offset..).ok_or(ProtocolError::InvalidTarget)?,
+    );
+    match result {
+        Ok(len) => Ok(len),
+        Err(error) => {
+            out.truncate(offset);
+            Err(error.into())
+        }
     }
 }
 
@@ -123,25 +142,6 @@ pub(crate) fn tls(
     }))
 }
 
-impl TlsUdp {
-    fn frame(&self, pkt: &PacketBuf, dst: &Address) -> io::Result<Vec<u8>> {
-        if pkt.len() > UDP_PACKET_MAX {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "datagram too large",
-            ));
-        }
-        let mut frame = Vec::new();
-        match self.mode {
-            NowhereUdpMode::Socket => {
-                append_socket_packet(&mut frame, &target_of(dst)?, pkt.as_slice())?
-            }
-            NowhereUdpMode::Target => frame.extend_from_slice(pkt.as_slice()),
-        }
-        Ok(frame)
-    }
-}
-
 impl PacketSession for TlsUdp {
     fn poll_send_with(
         &self,
@@ -153,14 +153,36 @@ impl PacketSession for TlsUdp {
         if self.closed.load(Ordering::Acquire) {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        let Ok(frame) = self.frame(pkt, dst) else {
+        let target = match self.mode {
+            NowhereUdpMode::Socket => match TargetRef::try_from(dst) {
+                Ok(target) => Some(target),
+                Err(_) => return Poll::Ready(Ok(())),
+            },
+            NowhereUdpMode::Target => None,
+        };
+        let Ok(target_len) = target.map(|target| target.encoded_len()).transpose() else {
             return Poll::Ready(Ok(()));
         };
-        let length = u16::try_from(frame.len())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "datagram too large"))?;
+        let Some(body_len) = pkt.len().checked_add(target_len.unwrap_or(0)) else {
+            return Poll::Ready(Ok(()));
+        };
+        if body_len > UDP_PACKET_MAX {
+            return Poll::Ready(Ok(()));
+        }
+        let Ok(length) = u16::try_from(body_len) else {
+            return Poll::Ready(Ok(()));
+        };
+        let header = length.to_be_bytes();
         self.outbox.poll_enqueue(cx, ticket, |(), frames| {
-            frames.extend_from_slice(&length.to_be_bytes());
-            frames.extend_from_slice(&frame);
+            let start = frames.len();
+            frames.extend_from_slice(&header);
+            if let Some(target) = target
+                && let Err(error) = append_target(frames, target)
+            {
+                frames.truncate(start);
+                return Err(error);
+            }
+            frames.extend_from_slice(pkt.as_slice());
             Ok(())
         })
     }
@@ -190,7 +212,7 @@ impl PacketSession for TlsUdp {
                     let from = match self.mode {
                         NowhereUdpMode::Target => self.target.clone(),
                         NowhereUdpMode::Socket => {
-                            let Ok((target, used)) = decode_target(&packet) else {
+                            let Ok((target, used)) = decode_target_ref(&packet) else {
                                 continue;
                             };
                             let Some(payload) = packet.get(used..) else {
@@ -200,7 +222,7 @@ impl PacketSession for TlsUdp {
                             buf.extend_from_slice(payload);
                             drop(read);
                             self.read_waiters.wake_all();
-                            return Poll::Ready(Ok(address_of(&target)));
+                            return Poll::Ready(Ok(address_of_ref(target)));
                         }
                     };
                     buf.clear();
@@ -363,17 +385,21 @@ impl PacketSession for QuicUdp {
             self.close();
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        if pkt.len() > UDP_PACKET_MAX {
+        let target = match self.mode {
+            NowhereUdpMode::Socket => match TargetRef::try_from(dst) {
+                Ok(target) => Some(target),
+                Err(_) => return Poll::Ready(Ok(())),
+            },
+            NowhereUdpMode::Target => None,
+        };
+        let Ok(target_len) = target.map(|target| target.encoded_len()).transpose() else {
             return Poll::Ready(Ok(()));
-        }
-        let mut body = Vec::new();
-        match self.mode {
-            NowhereUdpMode::Socket => {
-                if append_socket_packet(&mut body, &target_of(dst)?, pkt.as_slice()).is_err() {
-                    return Poll::Ready(Ok(()));
-                }
-            }
-            NowhereUdpMode::Target => body.extend_from_slice(pkt.as_slice()),
+        };
+        let Some(body_len) = pkt.len().checked_add(target_len.unwrap_or(0)) else {
+            return Poll::Ready(Ok(()));
+        };
+        if body_len > UDP_PACKET_MAX {
+            return Poll::Ready(Ok(()));
         }
         for _ in 0..2 {
             let Some(limit) = self.live.shared.quic.conn.max_datagram_size() else {
@@ -382,16 +408,16 @@ impl PacketSession for QuicUdp {
                     "nowhere portal does not support QUIC datagrams",
                 )));
             };
-            let sent = if body.len().saturating_add(UDP_HEADER_LEN) <= limit {
-                let mut frame = Vec::with_capacity(body.len() + UDP_HEADER_LEN);
-                frame.extend_from_slice(
-                    &encode_udp_data_header(self.route.id())
-                        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?,
-                );
-                frame.extend_from_slice(&body);
-                self.send_frame(frame)
+            let sent = if body_len.saturating_add(UDP_HEADER_LEN) <= limit {
+                match self.unfragmented_frame(target, pkt) {
+                    Ok(frame) => self.send_frame(frame),
+                    Err(error) => return Poll::Ready(Err(error)),
+                }
             } else {
                 let packet_id = self.packet_id.fetch_add(1, Ordering::Relaxed).max(1);
+                let Ok(body) = self.fragment_body(target, pkt, body_len) else {
+                    return Poll::Ready(Ok(()));
+                };
                 let Ok(fragments) = encode_udp_fragments(self.route.id(), packet_id, &body, limit)
                 else {
                     return Poll::Ready(Ok(()));
@@ -446,7 +472,7 @@ impl PacketSession for QuicUdp {
                     let from = match self.mode {
                         NowhereUdpMode::Target => self.target.clone(),
                         NowhereUdpMode::Socket => {
-                            let Ok((target, used)) = decode_target(&packet) else {
+                            let Ok((target, used)) = decode_target_ref(&packet) else {
                                 continue;
                             };
                             let Some(payload) = packet.get(used..) else {
@@ -454,7 +480,7 @@ impl PacketSession for QuicUdp {
                             };
                             buf.clear();
                             buf.extend_from_slice(payload);
-                            return Poll::Ready(Ok(address_of(&target)));
+                            return Poll::Ready(Ok(address_of_ref(target)));
                         }
                     };
                     buf.clear();
@@ -495,6 +521,38 @@ impl PacketSession for QuicUdp {
 }
 
 impl QuicUdp {
+    fn unfragmented_frame(
+        &self,
+        target: Option<TargetRef<'_>>,
+        pkt: &PacketBuf,
+    ) -> io::Result<Vec<u8>> {
+        let target_len = target
+            .map(|target| target.encoded_len())
+            .transpose()?
+            .unwrap_or(0);
+        let mut frame = Vec::with_capacity(UDP_HEADER_LEN + target_len + pkt.len());
+        frame.extend_from_slice(&encode_udp_data_header(self.route.id())?);
+        if let Some(target) = target {
+            append_target(&mut frame, target)?;
+        }
+        frame.extend_from_slice(pkt.as_slice());
+        Ok(frame)
+    }
+
+    fn fragment_body(
+        &self,
+        target: Option<TargetRef<'_>>,
+        pkt: &PacketBuf,
+        body_len: usize,
+    ) -> io::Result<Vec<u8>> {
+        let mut body = Vec::with_capacity(body_len);
+        if let Some(target) = target {
+            append_target(&mut body, target)?;
+        }
+        body.extend_from_slice(pkt.as_slice());
+        Ok(body)
+    }
+
     fn send_frame(&self, frame: Vec<u8>) -> Result<(), quinn::SendDatagramError> {
         self.live.shared.quic.conn.send_datagram(Bytes::from(frame))
     }
@@ -521,6 +579,7 @@ mod tests {
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::Notify;
+    use tokio::time::timeout;
 
     use super::*;
 
@@ -529,6 +588,68 @@ mod tests {
     impl Wake for NotifyWake {
         fn wake(self: Arc<Self>) {
             self.0.notify_one();
+        }
+    }
+
+    #[tokio::test]
+    async fn tls_udp_drops_bad_datagrams_and_keeps_the_session_usable() {
+        for (mode, bad_dst, bad_len) in [
+            (
+                NowhereUdpMode::Socket,
+                Address::new(&"x".repeat(254), 53),
+                1,
+            ),
+            (
+                NowhereUdpMode::Socket,
+                Address::new("origin.test", 53),
+                UDP_PACKET_MAX,
+            ),
+        ] {
+            let (near, mut peer) = tokio::io::duplex(1024);
+            let (near_read, near_write) = tokio::io::split(near);
+            let target = Address::new("origin.test", 53);
+            let session = tls(
+                TlsFlow {
+                    read: Box::new(near_read),
+                    write: Box::new(near_write),
+                },
+                mode,
+                &target,
+                &crate::testing::test_tasks(),
+            )
+            .unwrap();
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut bad = PacketBuf::from_slice(&vec![b'x'; bad_len]);
+            assert!(matches!(
+                session.poll_send_with(&mut cx, None, &mut bad, &bad_dst),
+                Poll::Ready(Ok(()))
+            ));
+
+            let mut good = PacketBuf::from_slice(b"ok");
+            timeout(
+                Duration::from_secs(1),
+                std::future::poll_fn(|cx| session.poll_send_with(cx, None, &mut good, &target)),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let mut header = [0; 2];
+            timeout(Duration::from_secs(1), peer.read_exact(&mut header))
+                .await
+                .unwrap()
+                .unwrap();
+            let body_len = usize::from(u16::from_be_bytes(header));
+            let mut body = vec![0; body_len];
+            timeout(Duration::from_secs(1), peer.read_exact(&mut body))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                body.ends_with(b"ok"),
+                "body len {} prefix {:?}",
+                body.len(),
+                body.get(..body.len().min(32))
+            );
         }
     }
 

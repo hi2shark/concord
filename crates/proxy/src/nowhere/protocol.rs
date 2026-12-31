@@ -13,6 +13,8 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 #[cfg(any(test, feature = "server"))]
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
+use concord_common::{Address, Host};
+
 pub const TLS_EXPORTER_LEN: usize = 32;
 pub const AUTH_FRAME_LEN: usize = 16;
 pub const AUTH_EXPORTER_LABEL: &[u8] = b"EXPORTER-Nowhere-nw3-Auth";
@@ -196,16 +198,42 @@ pub enum Target {
     Domain { host: String, port: u16 },
 }
 
-impl Target {
-    pub fn ip(address: SocketAddr) -> Result<Self, ProtocolError> {
-        if address.port() == 0 {
-            return Err(ProtocolError::InvalidTarget);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TargetRef<'a> {
+    Ip(SocketAddr),
+    Domain { host: &'a str, port: u16 },
+}
+
+impl<'a> From<&'a Target> for TargetRef<'a> {
+    fn from(target: &'a Target) -> Self {
+        match target {
+            Target::Ip(address) => Self::Ip(*address),
+            Target::Domain { host, port } => Self::Domain { host, port: *port },
         }
+    }
+}
+
+impl<'a> TryFrom<&'a Address> for TargetRef<'a> {
+    type Error = ProtocolError;
+
+    fn try_from(address: &'a Address) -> Result<Self, Self::Error> {
+        match address {
+            Address::Socket(address) => {
+                Self::ip(*address)?;
+                Ok(Self::Ip(*address))
+            }
+            Address::Domain(host, port) => Self::domain(host, *port),
+        }
+    }
+}
+
+impl<'a> TargetRef<'a> {
+    pub fn ip(address: SocketAddr) -> Result<Self, ProtocolError> {
+        validate_port(address.port())?;
         Ok(Self::Ip(address))
     }
 
-    pub fn domain(host: impl Into<String>, port: u16) -> Result<Self, ProtocolError> {
-        let host = host.into();
+    pub fn domain(host: &'a str, port: u16) -> Result<Self, ProtocolError> {
         validate_domain(host.as_bytes())?;
         validate_port(port)?;
         Ok(Self::Domain { host, port })
@@ -226,6 +254,39 @@ impl Target {
                 Ok(host.len() + 4)
             }
         }
+    }
+
+    pub fn to_owned(self) -> Target {
+        match self {
+            Self::Ip(address) => Target::Ip(address),
+            Self::Domain { host, port } => Target::Domain {
+                host: host.to_owned(),
+                port,
+            },
+        }
+    }
+}
+
+pub fn address_of_ref(target: TargetRef<'_>) -> Address {
+    match target {
+        TargetRef::Ip(address) => Address::Socket(address),
+        TargetRef::Domain { host, port } => Address::Domain(Host::from(host), port),
+    }
+}
+
+impl Target {
+    pub fn ip(address: SocketAddr) -> Result<Self, ProtocolError> {
+        if address.port() == 0 {
+            return Err(ProtocolError::InvalidTarget);
+        }
+        Ok(Self::Ip(address))
+    }
+
+    pub fn domain(host: impl Into<String>, port: u16) -> Result<Self, ProtocolError> {
+        let host = host.into();
+        validate_domain(host.as_bytes())?;
+        validate_port(port)?;
+        Ok(Self::Domain { host, port })
     }
 }
 
@@ -281,12 +342,19 @@ fn validate_domain(domain: &[u8]) -> Result<(), ProtocolError> {
 }
 
 pub fn encode_target_into(target: &Target, output: &mut [u8]) -> Result<usize, ProtocolError> {
+    encode_target_ref_into(TargetRef::from(target), output)
+}
+
+pub fn encode_target_ref_into(
+    target: TargetRef<'_>,
+    output: &mut [u8],
+) -> Result<usize, ProtocolError> {
     let len = target.encoded_len()?;
     if output.len() < len {
         return Err(ProtocolError::InvalidTarget);
     }
     match target {
-        Target::Ip(SocketAddr::V4(address)) => {
+        TargetRef::Ip(SocketAddr::V4(address)) => {
             if let Some(out) = output.get_mut(..TARGET_IPV4_LEN) {
                 if let Some(first) = out.first_mut() {
                     *first = TARGET_ATYP_IPV4;
@@ -299,7 +367,7 @@ pub fn encode_target_into(target: &Target, output: &mut [u8]) -> Result<usize, P
                 }
             }
         }
-        Target::Ip(SocketAddr::V6(address)) => {
+        TargetRef::Ip(SocketAddr::V6(address)) => {
             if let Some(out) = output.get_mut(..TARGET_IPV6_LEN) {
                 if let Some(first) = out.first_mut() {
                     *first = TARGET_ATYP_IPV6;
@@ -312,7 +380,7 @@ pub fn encode_target_into(target: &Target, output: &mut [u8]) -> Result<usize, P
                 }
             }
         }
-        Target::Domain { host, port } => {
+        TargetRef::Domain { host, port } => {
             if let Some(out) = output.get_mut(..len) {
                 if let Some(first) = out.first_mut() {
                     *first = TARGET_ATYP_DOMAIN;
@@ -332,7 +400,16 @@ pub fn encode_target_into(target: &Target, output: &mut [u8]) -> Result<usize, P
     Ok(len)
 }
 
+#[allow(
+    dead_code,
+    reason = "owned target decoding is retained for server and test callers"
+)]
 pub fn decode_target(input: &[u8]) -> Result<(Target, usize), ProtocolError> {
+    let (target, used) = decode_target_ref(input)?;
+    Ok((target.to_owned(), used))
+}
+
+pub fn decode_target_ref(input: &[u8]) -> Result<(TargetRef<'_>, usize), ProtocolError> {
     let kind = *input.first().ok_or(ProtocolError::InvalidTarget)?;
     match kind {
         TARGET_ATYP_IPV4 => {
@@ -349,7 +426,7 @@ pub fn decode_target(input: &[u8]) -> Result<(Target, usize), ProtocolError> {
                 .ok_or(ProtocolError::InvalidTarget)?;
             let port = u16::from_be_bytes(port_bytes);
             Ok((
-                Target::ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::from(octets)), port))?,
+                TargetRef::ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::from(octets)), port))?,
                 TARGET_IPV4_LEN,
             ))
         }
@@ -367,7 +444,7 @@ pub fn decode_target(input: &[u8]) -> Result<(Target, usize), ProtocolError> {
                 .ok_or(ProtocolError::InvalidTarget)?;
             let port = u16::from_be_bytes(port_bytes);
             Ok((
-                Target::ip(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(octets)), port))?,
+                TargetRef::ip(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(octets)), port))?,
                 TARGET_IPV6_LEN,
             ))
         }
@@ -378,14 +455,13 @@ pub fn decode_target(input: &[u8]) -> Result<(Target, usize), ProtocolError> {
             validate_domain(bytes.get(2..len + 2).ok_or(ProtocolError::InvalidTarget)?)?;
             let host =
                 std::str::from_utf8(bytes.get(2..len + 2).ok_or(ProtocolError::InvalidTarget)?)
-                    .map_err(|_| ProtocolError::InvalidTarget)?
-                    .to_owned();
+                    .map_err(|_| ProtocolError::InvalidTarget)?;
             let port_bytes: [u8; 2] = bytes
                 .get(len + 2..end)
                 .and_then(|v| v.try_into().ok())
                 .ok_or(ProtocolError::InvalidTarget)?;
             let port = u16::from_be_bytes(port_bytes);
-            Ok((Target::domain(host, port)?, end))
+            Ok((TargetRef::domain(host, port)?, end))
         }
         _ => Err(ProtocolError::InvalidTarget),
     }
@@ -565,3 +641,7 @@ pub fn udp_flow_id(stream_id: u64, server_initiated: bool) -> Result<u32, Protoc
         .filter(|id| *id <= MAX_FLOW_ID)
         .ok_or(ProtocolError::InvalidFlow)
 }
+
+#[cfg(test)]
+#[path = "protocol_tests.rs"]
+mod tests;
